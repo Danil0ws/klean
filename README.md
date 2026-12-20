@@ -224,6 +224,22 @@ List and remove globally installed packages (npm, cargo, pip, brew).
 klean globals
 ```
 
+## Tool Caches (`klean caches`)
+
+Detect and clean tool caches — uv, npm, pnpm, yarn, pip, cargo registry/git,
+Maven (`~/.m2`), Gradle, Go build cache, Homebrew, bun, deno, Composer and
+NuGet — in the same TUI pattern as artifact cleaning. Official clean commands
+are used when available (`uv cache clean`, `npm cache clean --force`,
+`pnpm store prune`, `pip cache purge`, `go clean -cache`, `brew cleanup -s`, …);
+caches without one are removed by directory. Nothing is cleaned without
+explicit selection (`Space`/`A`/`I`/`D`) plus confirmation. Docker is
+intentionally excluded (pruning images/volumes is not cache cleanup).
+
+```bash
+klean caches            # interactive TUI
+klean caches --dry-run  # list only, never deletes
+```
+
 ## Configuration
 
 ### .klignore Format

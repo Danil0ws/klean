@@ -69,13 +69,26 @@ impl GlobalPackage {
 
 /// Scan for global packages from all available managers.
 pub fn scan_all() -> Vec<GlobalPackage> {
+    scan_all_with_progress(|_, _| {})
+}
+
+/// Same scan, reporting (managers_checked, current_manager) for the loading UI.
+pub fn scan_all_with_progress(mut progress: impl FnMut(usize, &str)) -> Vec<GlobalPackage> {
     let mut packages = Vec::new();
-    packages.extend(scan_npm());
-    packages.extend(scan_cargo());
-    packages.extend(scan_pip());
-    packages.extend(scan_brew());
-    packages.extend(scan_binaries());
-    packages.extend(scan_runtimes());
+    for (i, (name, scan)) in [
+        ("npm", scan_npm as fn() -> Vec<GlobalPackage>),
+        ("cargo", scan_cargo),
+        ("pip", scan_pip),
+        ("brew", scan_brew),
+        ("binaries", scan_binaries),
+        ("runtimes", scan_runtimes),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        progress(i + 1, name);
+        packages.extend(scan());
+    }
     packages
 }
 

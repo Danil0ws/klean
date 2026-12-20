@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::ia::{remove_item, scan_all, AIItem, AIType};
-use super::Tui;
+use super::{LoadingFeed, Tui};
+use crate::ia::{remove_item, scan_all_with_progress, AIItem, AIType};
 
 pub struct IAReport {
     pub removed: usize,
@@ -51,6 +51,7 @@ struct State {
     filter: FilterMode,
     search: String,
     search_mode: bool,
+    feed: Arc<Mutex<LoadingFeed>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +82,10 @@ impl State {
             filter: FilterMode::All,
             search: String::new(),
             search_mode: false,
+            feed: Arc::new(Mutex::new(LoadingFeed::new(
+                "reading AI environment",
+                "areas",
+            ))),
         }
     }
 
@@ -95,11 +100,19 @@ impl State {
     }
 
     fn select_all(&mut self) {
-        if self.selected.len() == self.filtered_items().len() {
-            self.selected.clear();
-        } else {
-            self.selected = (0..self.filtered_items().len()).collect();
+        self.selected = (0..self.filtered_items().len()).collect();
+    }
+
+    fn invert_selection(&mut self) {
+        for i in 0..self.filtered_items().len() {
+            if !self.selected.remove(&i) {
+                self.selected.insert(i);
+            }
         }
+    }
+
+    fn select_none(&mut self) {
+        self.selected.clear();
     }
 
     fn select_all_duplicates(&mut self) {
@@ -213,13 +226,20 @@ impl Drop for TermGuard {
 }
 
 pub fn run_ia(dry_run: bool) -> Result<IAReport> {
+    let mut state = State::new();
     let scan_result: Arc<Mutex<Option<Vec<AIItem>>>> = Arc::new(Mutex::new(None));
     let scan_done = Arc::new(AtomicBool::new(false));
     {
         let result = Arc::clone(&scan_result);
         let done = Arc::clone(&scan_done);
+        let feed = Arc::clone(&state.feed);
         std::thread::spawn(move || {
-            let items = scan_all();
+            let items = scan_all_with_progress(|count, current| {
+                if let Ok(mut feed) = feed.lock() {
+                    feed.count = count;
+                    feed.current = Some(current.to_string());
+                }
+            });
             *result.lock().unwrap() = Some(items);
             done.store(true, Ordering::SeqCst);
         });
@@ -231,7 +251,6 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut state = State::new();
 
     loop {
         terminal.draw(|f| render(f, &mut state))?;
@@ -318,7 +337,9 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
                             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
                             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
                             KeyCode::Char(' ') => state.toggle_current(),
-                            KeyCode::Char('a') => state.select_all(),
+                            KeyCode::Char('a') | KeyCode::Char('A') => state.select_all(),
+                            KeyCode::Char('I') => state.invert_selection(),
+                            KeyCode::Char('D') => state.select_none(),
                             KeyCode::Char('d') => state.select_all_duplicates(),
                             KeyCode::Char('s') => {
                                 state.sort_by_size = !state.sort_by_size;
@@ -356,14 +377,18 @@ fn render(f: &mut Frame, state: &mut State) {
     if size.width == 0 || size.height == 0 {
         return;
     }
-
+    if state.ui == UiState::Scanning {
+        let feed = state.feed.lock().unwrap().clone();
+        Tui::render_loading(f, &feed);
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .margin(1)
+        .constraints([Constraint::Min(3), Constraint::Length(5)])
         .split(size);
-
     match &state.ui {
-        UiState::Scanning => render_scanning(f, chunks[0]),
+        UiState::Scanning => unreachable!(),
         UiState::Listing => render_list(f, state, chunks[0]),
         UiState::Confirming => {
             render_list(f, state, chunks[0]);
@@ -372,13 +397,9 @@ fn render(f: &mut Frame, state: &mut State) {
         UiState::Removing => render_removing(f, state, chunks[0]),
         UiState::Done => render_done(f, state, chunks[0]),
     }
-
-    let sort_label = if state.sort_by_size {
-        "↕size"
-    } else {
-        "↕type"
-    };
-
+    let filtered = state.filtered_items();
+    let total: u64 = filtered.iter().map(|i| i.size_bytes).sum();
+    let selected_size: u64 = state.selected_items().iter().map(|i| i.size_bytes).sum();
     let filter_label = match state.filter {
         FilterMode::All => "all",
         FilterMode::Skills => "skills",
@@ -386,42 +407,48 @@ fn render(f: &mut Frame, state: &mut State) {
         FilterMode::MCPServers => "mcp",
         FilterMode::Duplicates => "dupes",
     };
-
-    let footer_text = match state.ui {
-        UiState::Scanning => " Scanning AI environment… ".to_string(),
-        UiState::Listing => {
-            if state.search_mode {
-                format!(" search: {} (Enter/Esc to finish) ", state.search)
+    let note = if state.search_mode {
+        Some(format!("search: {} (Enter/Esc to finish)", state.search))
+    } else {
+        let dupes = filtered.iter().filter(|i| i.is_duplicate).count();
+        Some(format!(
+            "filter: {filter_label}{}",
+            if dupes > 0 {
+                format!(" · ⚠ {dupes} duplicates (d marks them)")
             } else {
-                format!(
-                    " ↑↓/jk  Space select  a all  d dupes  {} s  filter:{} f  / search  Enter remove  q quit ",
-                    sort_label, filter_label
-                )
+                String::new()
             }
-        }
-        UiState::Confirming => " y/Enter confirm removal  n/Esc cancel ".to_string(),
-        UiState::Removing => " Removing… ".to_string(),
-        UiState::Done => " Press any key to exit ".to_string(),
+        ))
     };
-
-    let footer = Paragraph::new(footer_text)
-        .style(Style::default().fg(Color::DarkGray))
-        .block(Block::default().borders(Borders::ALL));
-    f.render_widget(footer, chunks[1]);
-}
-
-fn render_scanning(f: &mut Frame, area: Rect) {
-    let p = Paragraph::new("\n\n  🔍 Scanning AI environment (skills, CLIs, MCP servers)…")
-        .block(Block::default().borders(Borders::ALL));
-    f.render_widget(p, area);
+    let sort_label = if state.sort_by_size {
+        "↕size"
+    } else {
+        "↕type"
+    };
+    Tui::render_pattern_footer(
+        f,
+        chunks[1],
+        "clean",
+        &[("S", sort_label), ("F", "filter"), ("/", "search")],
+        state.selected.len(),
+        selected_size,
+        total,
+        note,
+    );
 }
 
 fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
     let filtered = state.filtered_items();
 
     if filtered.is_empty() {
-        let p = Paragraph::new("\n\n  ✨ No AI items found.")
-            .block(Block::default().borders(Borders::ALL));
+        let p = Paragraph::new("✨ nothing left to clean — Q to quit")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(Color::Green))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            );
         f.render_widget(p, area);
         return;
     }
@@ -435,12 +462,13 @@ fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
         Cell::from("TYPE / VERSION").style(Style::default().add_modifier(Modifier::BOLD)),
     ]);
 
+    let largest = filtered.iter().map(|i| i.size_bytes).max().unwrap_or(0);
     let rows: Vec<Row> = filtered
         .iter()
         .enumerate()
         .map(|(i, item)| {
             let is_sel = state.selected.contains(&i);
-            let checkbox = if is_sel { "◉" } else { "○" };
+            let checkbox = if is_sel { "●" } else { "○" };
             let type_color = match item.item_type {
                 AIType::Skill => Color::Cyan,
                 AIType::CLI => Color::Green,
@@ -476,32 +504,49 @@ fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
                     Line::from(item.size_string()).alignment(ratatui::layout::Alignment::Right),
                 )
                 .style(Style::default().fg(Color::Cyan)),
-                Cell::from(""),
+                Cell::from(Tui::size_bar(
+                    if largest == 0 {
+                        0.0
+                    } else {
+                        item.size_bytes as f64 / largest as f64
+                    },
+                    8,
+                ))
+                .style(Style::default().fg(if is_sel {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                })),
                 Cell::from(type_version).style(Style::default().fg(type_color)),
             ])
             .style(row_style)
         })
         .collect();
 
-    let sel = state.selected.len();
-    let dup_count = filtered.iter().filter(|i| i.is_duplicate).count();
-    let mut title_parts = vec![format!(" ia — {} items", filtered.len())];
-    if sel > 0 {
-        title_parts.push(format!("  ({} selected)", sel));
-    }
-    if dup_count > 0 {
-        title_parts.push(format!("  ⚠ {} duplicates", dup_count));
-    }
-    let title = title_parts.join("");
+    let total: u64 = filtered.iter().map(|i| i.size_bytes).sum();
+    let title = Tui::pattern_title(format!(
+        "{} items · 3 areas · {}",
+        filtered.len(),
+        Tui::bytes(total)
+    ));
 
     let widths = [
-        Constraint::Length(2),
+        Constraint::Length(1),
         Constraint::Min(16),
-        Constraint::Length(12),
+        Constraint::Length(11),
         Constraint::Length(8),
         Constraint::Min(20),
     ];
-    Tui::render_table(f, area, &mut state.table, header, rows, &widths, Color::Cyan, Some(title));
+    Tui::render_table(
+        f,
+        area,
+        &mut state.table,
+        header,
+        rows,
+        &widths,
+        Color::Cyan,
+        Some(title),
+    );
 }
 
 fn render_confirm_dialog(f: &mut Frame, state: &State, area: Rect) {

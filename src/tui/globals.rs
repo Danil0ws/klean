@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::globals::{check_updates, scan_all, uninstall, GlobalPackage, Manager};
-use super::Tui;
+use super::{LoadingFeed, Tui};
+use crate::globals::{check_updates, scan_all_with_progress, uninstall, GlobalPackage, Manager};
 
 pub struct GlobalsReport {
     pub removed: usize,
@@ -62,6 +62,7 @@ struct State {
     update_scan: Arc<Mutex<Option<HashMap<String, String>>>>,
     update_scan_done: Arc<AtomicBool>,
     update_scanning: bool,
+    feed: Arc<Mutex<LoadingFeed>>,
 }
 
 impl State {
@@ -87,6 +88,10 @@ impl State {
             update_scan: Arc::new(Mutex::new(None)),
             update_scan_done: Arc::new(AtomicBool::new(false)),
             update_scanning: false,
+            feed: Arc::new(Mutex::new(LoadingFeed::new(
+                "reading global packages",
+                "managers",
+            ))),
         }
     }
 
@@ -122,11 +127,19 @@ impl State {
     }
 
     fn select_all(&mut self) {
-        if self.selected.len() == self.packages.len() {
-            self.selected.clear();
-        } else {
-            self.selected = (0..self.packages.len()).collect();
+        self.selected = self.filtered_indices().into_iter().collect();
+    }
+
+    fn invert_selection(&mut self) {
+        for i in self.filtered_indices() {
+            if !self.selected.remove(&i) {
+                self.selected.insert(i);
+            }
         }
+    }
+
+    fn select_none(&mut self) {
+        self.selected.clear();
     }
 
     fn move_cursor(&mut self, delta: i64) {
@@ -209,13 +222,20 @@ impl Drop for TermGuard {
 }
 
 pub fn run_globals(dry_run: bool) -> Result<GlobalsReport> {
+    let mut state = State::new();
     let scan_result: Arc<Mutex<Option<Vec<GlobalPackage>>>> = Arc::new(Mutex::new(None));
     let scan_done = Arc::new(AtomicBool::new(false));
     {
         let result = Arc::clone(&scan_result);
         let done = Arc::clone(&scan_done);
+        let feed = Arc::clone(&state.feed);
         std::thread::spawn(move || {
-            let packages = scan_all();
+            let packages = scan_all_with_progress(|count, current| {
+                if let Ok(mut feed) = feed.lock() {
+                    feed.count = count;
+                    feed.current = Some(current.to_string());
+                }
+            });
             *result.lock().unwrap() = Some(packages);
             done.store(true, Ordering::SeqCst);
         });
@@ -227,7 +247,6 @@ pub fn run_globals(dry_run: bool) -> Result<GlobalsReport> {
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut state = State::new();
 
     loop {
         terminal.draw(|f| render(f, &mut state))?;
@@ -320,7 +339,9 @@ pub fn run_globals(dry_run: bool) -> Result<GlobalsReport> {
                             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
                             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
                             KeyCode::Char(' ') => state.toggle_current(),
-                            KeyCode::Char('a') => state.select_all(),
+                            KeyCode::Char('a') | KeyCode::Char('A') => state.select_all(),
+                            KeyCode::Char('I') => state.invert_selection(),
+                            KeyCode::Char('D') => state.select_none(),
                             KeyCode::Char('s') => {
                                 state.sort_by_size = !state.sort_by_size;
                                 state.sort_packages();
@@ -358,14 +379,18 @@ fn render(f: &mut Frame, state: &mut State) {
     if size.width == 0 || size.height == 0 {
         return;
     }
-
+    if state.ui == UiState::Scanning {
+        let feed = state.feed.lock().unwrap().clone();
+        Tui::render_loading(f, &feed);
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .margin(1)
+        .constraints([Constraint::Min(3), Constraint::Length(5)])
         .split(size);
-
     match &state.ui {
-        UiState::Scanning => render_scanning(f, chunks[0]),
+        UiState::Scanning => unreachable!(),
         UiState::Listing => render_list(f, state, chunks[0]),
         UiState::Confirming => {
             render_list(f, state, chunks[0]);
@@ -374,65 +399,57 @@ fn render(f: &mut Frame, state: &mut State) {
         UiState::Removing => render_removing(f, state, chunks[0]),
         UiState::Done => render_done(f, state, chunks[0]),
     }
-
-    let update_status = if state.update_scanning {
-        " ⟳ checking updates… "
+    let total: u64 = state.packages.iter().map(|p| p.size_bytes).sum();
+    let selected_size: u64 = state
+        .selected
+        .iter()
+        .filter_map(|&i| state.packages.get(i))
+        .map(|p| p.size_bytes)
+        .sum();
+    let note = if state.search_mode {
+        Some(format!("search: {} (Enter/Esc to finish)", state.search))
+    } else if state.update_scanning {
+        Some("⟳ checking updates…".to_string())
     } else {
-        let count = state
+        let updates = state
             .packages
             .iter()
             .filter(|p| p.update_available.is_some())
             .count();
-        if count > 0 {
-            "⬆ updates available "
-        } else {
-            ""
-        }
+        (updates > 0).then(|| format!("⬆ {updates} update(s) available"))
     };
-
     let sort_label = if state.sort_by_size {
         "↕size"
     } else {
         "↕mgr"
     };
-
-    let footer_text = match state.ui {
-        UiState::Scanning => " Scanning… ".to_string(),
-        UiState::Listing => {
-            if state.search_mode {
-                format!(" search: {} (Enter/Esc to finish) ", state.search)
-            } else {
-                format!(
-                    " ↑↓/jk  Space select  a all  {} s  f filter  / search  u updates  Enter remove  q quit {}",
-                    sort_label, update_status
-                )
-            }
-        }
-        UiState::Confirming => " y/Enter confirm removal  n/Esc cancel ".to_string(),
-        UiState::Removing => " Removing… ".to_string(),
-        UiState::Done => " Press any key to exit ".to_string(),
-    };
-    let footer_style = if state.update_scanning {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let footer = Paragraph::new(footer_text)
-        .style(footer_style)
-        .block(Block::default().borders(Borders::ALL));
-    f.render_widget(footer, chunks[1]);
-}
-
-fn render_scanning(f: &mut Frame, area: Rect) {
-    let p = Paragraph::new("\n\n  🔍 Scanning global packages (npm, cargo, pip, brew, binaries)…")
-        .block(Block::default().borders(Borders::ALL));
-    f.render_widget(p, area);
+    Tui::render_pattern_footer(
+        f,
+        chunks[1],
+        "clean",
+        &[
+            ("S", sort_label),
+            ("F", "filter"),
+            ("/", "search"),
+            ("U", "updates"),
+        ],
+        state.selected.len(),
+        selected_size,
+        total,
+        note,
+    );
 }
 
 fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
     if state.packages.is_empty() {
-        let p = Paragraph::new("\n\n  ✨ No global packages found.")
-            .block(Block::default().borders(Borders::ALL));
+        let p = Paragraph::new("✨ nothing left to clean — Q to quit")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(Color::Green))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            );
         f.render_widget(p, area);
         return;
     }
@@ -447,12 +464,18 @@ fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
     ]);
 
     let filtered = state.filtered_indices();
+    let largest = state
+        .packages
+        .iter()
+        .map(|p| p.size_bytes)
+        .max()
+        .unwrap_or(0);
     let rows: Vec<Row> = filtered
         .iter()
         .map(|&i| {
             let pkg = &state.packages[i];
             let is_sel = state.selected.contains(&i);
-            let checkbox = if is_sel { "◉" } else { "○" };
+            let checkbox = if is_sel { "●" } else { "○" };
             let mgr_color = match pkg.manager {
                 Manager::Npm => Color::Red,
                 Manager::Cargo => Color::Yellow,
@@ -462,7 +485,9 @@ fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
                 Manager::Runtime => Color::Cyan,
             };
             let row_style = if is_sel {
-                Style::default().fg(Color::Green)
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -480,36 +505,56 @@ fn render_list(f: &mut Frame, state: &mut State, area: Rect) {
                     Line::from(pkg.size_string()).alignment(ratatui::layout::Alignment::Right),
                 )
                 .style(Style::default().fg(Color::Cyan)),
-                Cell::from(""),
+                Cell::from(Tui::size_bar(
+                    if largest == 0 {
+                        0.0
+                    } else {
+                        pkg.size_bytes as f64 / largest as f64
+                    },
+                    8,
+                ))
+                .style(Style::default().fg(if is_sel {
+                    Color::Green
+                } else {
+                    Color::DarkGray
+                })),
                 Cell::from(manager_version).style(Style::default().fg(mgr_color)),
             ])
             .style(row_style)
         })
         .collect();
 
-    let sel = state.selected.len();
-    let updates_count = state
+    let managers = state
         .packages
         .iter()
-        .filter(|p| p.update_available.is_some())
-        .count();
-    let mut title_parts = vec![format!(" globals — {} packages", state.packages.len())];
-    if sel > 0 {
-        title_parts.push(format!("  ({} selected)", sel));
-    }
-    if updates_count > 0 {
-        title_parts.push(format!("  ⬆ {} with update", updates_count));
-    }
-    let title = title_parts.join("");
+        .map(|p| p.manager.label())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let total: u64 = state.packages.iter().map(|p| p.size_bytes).sum();
+    let title = Tui::pattern_title(format!(
+        "{} packages · {} managers · {}",
+        state.packages.len(),
+        managers,
+        Tui::bytes(total)
+    ));
 
     let widths = [
-        Constraint::Length(2),
+        Constraint::Length(1),
         Constraint::Min(16),
-        Constraint::Length(12),
+        Constraint::Length(11),
         Constraint::Length(8),
         Constraint::Min(20),
     ];
-    Tui::render_table(f, area, &mut state.table, header, rows, &widths, Color::Cyan, Some(title));
+    Tui::render_table(
+        f,
+        area,
+        &mut state.table,
+        header,
+        rows,
+        &widths,
+        Color::Cyan,
+        Some(title),
+    );
 }
 
 fn render_confirm_dialog(f: &mut Frame, state: &State, area: Rect) {

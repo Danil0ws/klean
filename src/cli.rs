@@ -144,6 +144,9 @@ pub enum Mode {
     /// Organize AI environment (skills, CLIs, MCP servers)
     #[value(name = "ia")]
     IA,
+    /// Clean tool caches (uv, npm, cargo, Maven, Gradle, …)
+    #[value(name = "caches")]
+    Caches,
 }
 
 impl Cli {

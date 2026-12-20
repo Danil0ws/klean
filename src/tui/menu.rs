@@ -26,6 +26,7 @@ pub enum MenuChoice {
     Clean,
     Globals,
     IA,
+    Caches,
     Stats,
     Update,
     Quit,
@@ -56,6 +57,11 @@ const BASE_ITEMS: &[(MenuChoice, &str, &str)] = &[
         MenuChoice::IA,
         "AI environment",
         "skills, CLIs, MCP servers",
+    ),
+    (
+        MenuChoice::Caches,
+        "Tool caches",
+        "uv, npm, cargo, Maven, Gradle, …",
     ),
     (MenuChoice::Stats, "Statistics", "cleanup history"),
     (MenuChoice::Quit, "Quit", ""),
@@ -144,10 +150,11 @@ pub fn run_menu(version: &str) -> Result<MenuChoice> {
                 KeyCode::Char('1') => return Ok(MenuChoice::Clean),
                 KeyCode::Char('2') => return Ok(MenuChoice::Globals),
                 KeyCode::Char('3') => return Ok(MenuChoice::IA),
-                KeyCode::Char('4') => return Ok(MenuChoice::Stats),
-                KeyCode::Char('5') if !has_update => return Ok(MenuChoice::Quit),
-                KeyCode::Char('5') if has_update => return Ok(MenuChoice::Update),
-                KeyCode::Char('6') if has_update => return Ok(MenuChoice::Quit),
+                KeyCode::Char('4') => return Ok(MenuChoice::Caches),
+                KeyCode::Char('5') => return Ok(MenuChoice::Stats),
+                KeyCode::Char('6') if !has_update => return Ok(MenuChoice::Quit),
+                KeyCode::Char('6') if has_update => return Ok(MenuChoice::Update),
+                KeyCode::Char('7') if has_update => return Ok(MenuChoice::Quit),
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(MenuChoice::Quit),
                 KeyCode::Enter => {
                     let choice = item_at(state.cursor, has_update);
@@ -160,10 +167,11 @@ pub fn run_menu(version: &str) -> Result<MenuChoice> {
 }
 
 fn item_at(idx: usize, has_update: bool) -> MenuChoice {
-    // Items: 0=Clean 1=Globals 2=Stats [3=Update if avail] last=Quit
-    if !has_update || idx < 3 {
+    // Items: BASE_ITEMS with Update inserted before Quit when available.
+    let quit_idx = BASE_ITEMS.len() - 1;
+    if !has_update || idx < quit_idx {
         BASE_ITEMS[idx].0.clone()
-    } else if idx == 3 {
+    } else if idx == quit_idx {
         MenuChoice::Update
     } else {
         MenuChoice::Quit
@@ -225,7 +233,7 @@ fn render(f: &mut Frame, state: &State, version: &str, vi: Option<&VersionInfo>)
     // ── Menu items ────────────────────────────────────────────────────────────
     // Build the full item list dynamically: base items with "Quit" last, inserting
     // "Update" before "Quit" when an update is available.
-    let mut items: Vec<(MenuChoice, String, &str)> = BASE_ITEMS[..3]
+    let mut items: Vec<(MenuChoice, String, &str)> = BASE_ITEMS[..BASE_ITEMS.len() - 1]
         .iter()
         .map(|(c, l, h)| (c.clone(), l.to_string(), *h))
         .collect();

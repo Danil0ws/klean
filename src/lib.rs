@@ -1,5 +1,6 @@
 //! klean — safe, non-recursive artifact cleaner for development environments.
 
+pub mod caches;
 pub mod cleaner;
 pub mod cli;
 pub mod config;

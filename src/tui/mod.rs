@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod caches;
 pub mod globals;
 pub mod ia;
 pub mod interactive;
 pub mod menu;
 
+pub use caches::run_caches;
 pub use globals::run_globals;
 pub use ia::run_ia;
 pub use interactive::InteractiveMode;
@@ -154,6 +156,33 @@ impl ScanFeed {
     }
 
     pub fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+}
+
+/// Live progress for any scan screen (globals, IA, caches): the same loading
+/// pattern as the artifact scan — logo, stage, counter with rate, current item.
+#[derive(Debug, Clone)]
+pub struct LoadingFeed {
+    pub started: Instant,
+    pub stage: String,
+    /// Unit counted in the counter line (e.g. "folders", "managers").
+    pub unit: &'static str,
+    pub count: usize,
+    pub current: Option<String>,
+}
+
+impl LoadingFeed {
+    pub fn new(stage: impl Into<String>, unit: &'static str) -> Self {
+        Self {
+            started: Instant::now(),
+            stage: stage.into(),
+            unit,
+            count: 0,
+            current: None,
+        }
+    }
+    pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
 }
@@ -648,8 +677,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub struct Tui;
 
 impl Tui {
-    /// Loading screen: logo, the directory being read, counters, elapsed time.
-    /// Reusable table renderer shared by ia/globals TUIs.
+    /// Reusable table renderer shared by every list screen, in the artifact
+    /// pattern: dark border, cyan header, ▶ cursor.
     #[allow(clippy::too_many_arguments)]
     pub fn render_table(
         f: &mut Frame,
@@ -659,27 +688,134 @@ impl Tui {
         rows: Vec<Row<'static>>,
         widths: &[Constraint],
         header_color: Color,
-        title: Option<String>,
+        title: Option<Line<'static>>,
     ) {
         let header = header
-            .style(Style::default().fg(header_color).add_modifier(Modifier::BOLD))
+            .style(
+                Style::default()
+                    .fg(header_color)
+                    .add_modifier(Modifier::BOLD),
+            )
             .height(1);
-        let mut block = Block::default().borders(Borders::ALL);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray));
         if let Some(t) = title {
             block = block.title(t);
         }
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
-            .highlight_style(Style::default().bg(Color::DarkGray));
+            .highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
         f.render_stateful_widget(table, area, state);
     }
 
-    pub fn render_scanning(f: &mut Frame, feed: &ScanFeed, root: &Path) {
+    /// Pattern title: ` klean ` badge + counts, as on the artifact screen.
+    pub fn pattern_title(summary: String) -> Line<'static> {
+        Line::from(vec![
+            Span::styled(
+                " klean ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" {summary} ")),
+        ])
+    }
+
+    /// Pattern footer: key hints line + selection status line, bordered.
+    /// `extra_keys` are screen-specific hints appended after the standard set;
+    /// `note` is an optional third status line (search, updates, filter…).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pattern_footer(
+        f: &mut Frame,
+        area: Rect,
+        action: &str,
+        extra_keys: &[(&str, &str)],
+        selected_count: usize,
+        selected_size: u64,
+        total_size: u64,
+        note: Option<String>,
+    ) {
+        let mut keys: Vec<(&str, &str)> = vec![
+            ("↑↓", "move"),
+            ("Space", "mark"),
+            ("A", "all"),
+            ("I", "invert"),
+            ("D", "none"),
+            ("Enter", action),
+            ("Q", "quit"),
+            ("Esc", "menu"),
+        ];
+        keys.extend_from_slice(extra_keys);
+        let mut lines = vec![Line::from(
+            keys.into_iter()
+                .flat_map(|(key, label)| key_hint(key, label))
+                .collect::<Vec<_>>(),
+        )];
+        lines.push(if selected_count == 0 {
+            Line::from(Span::styled(
+                "○ nothing selected — Space marks the row, A marks all, click also selects",
+                Style::default().fg(Color::DarkGray),
+            ))
+        } else {
+            let fraction = if total_size == 0 {
+                0.0
+            } else {
+                selected_size as f64 / total_size as f64
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("● {selected_count} selected · {} ", bytes(selected_size)),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("de {} ", bytes(total_size)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(size_bar(fraction, 12), Style::default().fg(Color::Green)),
+                Span::styled(
+                    format!(" {:.0}%", fraction * 100.0),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        });
+        if let Some(note) = note {
+            lines.push(Line::from(Span::styled(
+                note,
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let footer = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+        f.render_widget(footer, area);
+    }
+
+    pub fn size_bar(fraction: f64, width: usize) -> String {
+        size_bar(fraction, width)
+    }
+
+    pub fn bytes(size: u64) -> String {
+        bytes(size)
+    }
+
+    /// Loading screen in the artifact pattern: logo, stage, counter with
+    /// rate and elapsed clock, current item, Esc/Q.
+    pub fn render_loading(f: &mut Frame, feed: &LoadingFeed) {
         let area = f.area();
         let elapsed = feed.elapsed();
         let frame = spinner(elapsed);
-
         let mut lines: Vec<Line> = Vec::new();
         if area.width >= 50 && area.height >= 14 {
             lines.extend(
@@ -696,31 +832,32 @@ impl Tui {
             )));
             lines.push(Line::from(""));
         }
-
         lines.push(Line::from(vec![
             Span::styled(format!("{frame} "), Style::default().fg(Color::Cyan)),
-            Span::raw("reading folders and files"),
+            Span::raw(feed.stage.clone()),
         ]));
-
         let seconds = elapsed.as_secs_f32();
-        let rate = if seconds >= 0.5 {
-            format!(" · {:.0} pastas/s", feed.dirs as f32 / seconds)
+        let rate = if seconds >= 0.5 && feed.count > 3 {
+            format!(
+                " · {:.0} {}/s",
+                feed.count as f32 / seconds,
+                if feed.unit == "folders" {
+                    "pastas"
+                } else {
+                    feed.unit
+                }
+            )
         } else {
             String::new()
         };
         lines.push(Line::from(Span::styled(
-            format!("{} folders{rate} · {}", feed.dirs, clock(elapsed)),
+            format!("{} {}{rate} · {}", feed.count, feed.unit, clock(elapsed)),
             Style::default().fg(Color::DarkGray),
         )));
-
         lines.push(Line::from(""));
         if let Some(current) = &feed.current {
-            let shown = current.strip_prefix(root).unwrap_or(current);
             lines.push(Line::from(Span::styled(
-                truncate_middle(
-                    &shown.display().to_string(),
-                    area.width.saturating_sub(8) as usize,
-                ),
+                truncate_middle(current, area.width.saturating_sub(8) as usize),
                 Style::default().fg(Color::Gray),
             )));
         }
@@ -729,7 +866,6 @@ impl Tui {
             "Esc — back to menu  ·  Q — quit",
             Style::default().fg(Color::DarkGray),
         )));
-
         let rect = centered_rect(
             area,
             64.min(area.width.saturating_sub(2)).max(20),
@@ -737,6 +873,21 @@ impl Tui {
         );
         f.render_widget(Clear, rect);
         f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+    }
+
+    pub fn render_scanning(f: &mut Frame, feed: &ScanFeed, root: &Path) {
+        let current = feed
+            .current
+            .as_ref()
+            .map(|c| c.strip_prefix(root).unwrap_or(c).display().to_string());
+        let loading = LoadingFeed {
+            started: feed.started,
+            stage: "reading folders and files".to_string(),
+            unit: "folders",
+            count: feed.dirs,
+            current,
+        };
+        Self::render_loading(f, &loading);
     }
 
     pub fn render_list(f: &mut Frame, state: &mut TuiState) {

@@ -10,7 +10,7 @@ use klean::patterns::get_default_patterns;
 use klean::plugins;
 use klean::scanner::{parse_size, Artifact, ArtifactScanner, ProjectGroup, ScanOutcome};
 use klean::trash;
-use klean::tui::{run_globals, run_menu, CleanContext, InteractiveMode, MenuChoice};
+use klean::tui::{run_caches, run_globals, run_menu, CleanContext, InteractiveMode, MenuChoice};
 use klean::update;
 use klean::watch::{self, WatchOptions};
 use klean::web::{self, WebConfig};
@@ -63,6 +63,30 @@ fn main() -> Result<()> {
         }
         Mode::Update => {
             return update::self_update(cli.dry_run);
+        }
+        Mode::Caches => {
+            if cli.dry_run || !std::io::stdout().is_terminal() {
+                // Safe listing: dry-run never deletes, and a pipe gets a report.
+                for entry in klean::caches::scan_caches() {
+                    println!(
+                        "{:>12}  {:<24} {} · {}",
+                        entry.size_string(),
+                        entry.name,
+                        entry.path.display(),
+                        entry.action
+                    );
+                }
+                return Ok(());
+            }
+            let report = run_caches(false)?;
+            if report.removed > 0 && !cli.quiet {
+                println!(
+                    "✓ {} cache(s) cleaned — {} freed",
+                    report.removed,
+                    humansize::format_size(report.freed, humansize::BINARY)
+                );
+            }
+            return Ok(());
         }
         Mode::IA => {
             let report = klean::tui::run_ia(cli.dry_run)?;
@@ -160,6 +184,17 @@ fn main() -> Result<()> {
                             } else {
                                 String::new()
                             }
+                        );
+                    }
+                    return Ok(());
+                }
+                MenuChoice::Caches => {
+                    let report = run_caches(cli.dry_run)?;
+                    if report.removed > 0 && !cli.quiet {
+                        println!(
+                            "✓ {} cache(s) cleaned — {} freed",
+                            report.removed,
+                            humansize::format_size(report.freed, humansize::BINARY)
                         );
                     }
                     return Ok(());

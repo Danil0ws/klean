@@ -65,9 +65,17 @@ impl AIItem {
 
 /// Scan for all AI-related items.
 pub fn scan_all() -> Vec<AIItem> {
+    scan_all_with_progress(|_, _| {})
+}
+
+/// Same scan, reporting (areas_checked, current_area) for the loading UI.
+pub fn scan_all_with_progress(mut progress: impl FnMut(usize, &str)) -> Vec<AIItem> {
     let mut items = Vec::new();
+    progress(1, "skills");
     items.extend(scan_skills());
+    progress(2, "AI CLIs");
     items.extend(scan_ai_clis());
+    progress(3, "MCP servers");
     items.extend(scan_mcp_servers());
     mark_duplicates(&mut items);
     items
