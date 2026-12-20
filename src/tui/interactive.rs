@@ -93,6 +93,9 @@ impl InteractiveMode {
 
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
+        // Fresh buffer diffs against blank; without clear, the previous
+        // screen bleeds through every cell the new frame leaves empty.
+        terminal.clear()?;
 
         let mut state = TuiState::new(Vec::new(), ctx.root.clone());
         let mut scanning = true;
@@ -275,7 +278,11 @@ impl InteractiveMode {
                             }
                             // The result stays until it is dismissed; Q still exits.
                             InputMode::Summary => match key.code {
-                                KeyCode::Char('q') | KeyCode::Esc => break,
+                                KeyCode::Esc => {
+                                    back_to_menu = true;
+                                    break;
+                                }
+                                KeyCode::Char('q') => break,
                                 KeyCode::Char('u') | KeyCode::Char('U') => {
                                     match trash::undo_last() {
                                         Ok(Some(report)) if !report.restored.is_empty() => {

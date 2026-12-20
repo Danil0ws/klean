@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Wrap},
     Frame,
 };
 use std::path::{Path, PathBuf};
@@ -187,6 +187,35 @@ impl LoadingFeed {
     }
 }
 
+/// Live removal progress shared by globals / IA / caches: the worker thread
+/// streams captured command output here; the UI only ever renders this feed,
+/// so child processes never write to the terminal themselves.
+#[derive(Debug, Default)]
+pub struct RemoveFeed {
+    pub log: Vec<String>,
+    pub total: usize,
+    pub done: usize,
+    pub removed: usize,
+    pub freed: u64,
+    pub finished: bool,
+}
+
+impl RemoveFeed {
+    pub fn new(total: usize) -> Self {
+        Self {
+            total,
+            ..Self::default()
+        }
+    }
+    pub fn push(&mut self, line: String) {
+        // Bound the log: keep the tail the user can actually scroll back to.
+        if self.log.len() >= 500 {
+            self.log.drain(..100);
+        }
+        self.log.push(line);
+    }
+}
+
 /// Live clean progress: written by the worker thread, read once per frame.
 pub struct CleanFeed {
     pub started: Instant,
@@ -338,7 +367,9 @@ pub struct TuiState {
 }
 
 impl TuiState {
-    pub fn new(artifacts: Vec<Artifact>, root: std::path::PathBuf) -> Self {
+    pub fn new(mut artifacts: Vec<Artifact>, root: std::path::PathBuf) -> Self {
+        // Always biggest first, like every other list.
+        artifacts.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
         let count = artifacts.len();
         let mut table_state = TableState::default();
         table_state.select(if count == 0 { None } else { Some(0) });
@@ -800,6 +831,95 @@ impl Tui {
                 .border_style(Style::default().fg(Color::DarkGray)),
         );
         f.render_widget(footer, area);
+    }
+
+    /// Removing/Log screen in the artifact pattern: ` klean ` badge header
+    /// with counts, progress gauge, chronological log panel. The caller adds
+    /// the pattern footer below, exactly like the list screens.
+    pub fn render_removing(f: &mut Frame, area: Rect, noun: &str, feed: &RemoveFeed) {
+        let percent = (feed.done.min(feed.total) * 100)
+            .checked_div(feed.total)
+            .unwrap_or(100) as u16;
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(0)])
+            .split(area);
+        let title = Self::pattern_title(format!(
+            "removing {} · {}/{} · {} freed",
+            noun,
+            feed.done.min(feed.total),
+            feed.total,
+            bytes(feed.freed)
+        ));
+        let gauge = Gauge::default()
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(title),
+            )
+            .gauge_style(Style::default().fg(Color::Cyan))
+            .percent(percent)
+            .label(format!("{}/{}", feed.done.min(feed.total), feed.total));
+        f.render_widget(gauge, chunks[0]);
+
+        let inner_w = chunks[1].width.saturating_sub(2).max(1) as usize;
+        let visible = chunks[1].height.saturating_sub(2) as usize;
+        // Chronological, wrapped, pinned to the tail.
+        let mut wrapped = 0usize;
+        let lines: Vec<Line> = feed
+            .log
+            .iter()
+            .map(|l| {
+                wrapped += (l.chars().count().max(1)).div_ceil(inner_w);
+                let color = if l.starts_with('✓') {
+                    Color::Green
+                } else if l.starts_with('✗') {
+                    Color::Red
+                } else if l.starts_with('$') {
+                    Color::Cyan
+                } else {
+                    Color::Gray
+                };
+                Line::from(Span::styled(l.clone(), Style::default().fg(color)))
+            })
+            .collect();
+        let scroll = wrapped.saturating_sub(visible) as u16;
+        let log = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(" Log "),
+            );
+        f.render_widget(log, chunks[1]);
+    }
+
+    /// Done screen in the artifact pattern (badge header + status lines).
+    pub fn render_done(f: &mut Frame, area: Rect, summary: String) {
+        let text = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  ✓ {summary}"),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Esc — back to menu   Enter/Q — exit",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let p = Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(Self::pattern_title("done".to_string())),
+        );
+        f.render_widget(p, area);
     }
 
     pub fn size_bar(fraction: f64, width: usize) -> String {
@@ -2044,6 +2164,36 @@ mod tests {
         assert!(s.toast.is_some());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artifacts_are_always_biggest_first() {
+        let artifacts = [10u64, 300, 50]
+            .iter()
+            .enumerate()
+            .map(|(i, size)| Artifact {
+                path: std::path::PathBuf::from(format!("/tmp/a{i}/node_modules")),
+                size: *size,
+                name: "node_modules".to_string(),
+                pattern_name: "node_modules".to_string(),
+                modified: None,
+                is_safe: true,
+                project: std::path::PathBuf::from(format!("/tmp/a{i}")),
+            })
+            .collect();
+        let s = TuiState::new(artifacts, std::path::PathBuf::from("/tmp"));
+        let sizes: Vec<u64> = s.artifacts.iter().map(|a| a.size).collect();
+        assert_eq!(sizes, vec![300, 50, 10]);
+    }
+
+    #[test]
+    fn remove_feed_log_is_bounded() {
+        let mut feed = RemoveFeed::new(1);
+        for i in 0..600 {
+            feed.push(format!("line {i}"));
+        }
+        assert!(feed.log.len() <= 500);
+        assert_eq!(feed.log.last().unwrap(), "line 599");
     }
 
     fn artifact_at(path: &Path) -> Artifact {

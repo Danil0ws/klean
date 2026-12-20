@@ -78,11 +78,26 @@ pub fn scan_all_with_progress(mut progress: impl FnMut(usize, &str)) -> Vec<AIIt
     progress(3, "MCP servers");
     items.extend(scan_mcp_servers());
     mark_duplicates(&mut items);
+    // Always biggest first.
+    items.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     items
 }
 
 /// Remove an AI item (noop when dry_run is true).
 pub fn remove_item(item: &AIItem, dry_run: bool) -> Result<()> {
+    remove_item_with_log(item, dry_run, &mut |_| {})
+}
+
+/// Same, streaming captured command output line by line (TUI log panel).
+pub fn remove_item_with_log(
+    item: &AIItem,
+    dry_run: bool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<()> {
     if dry_run {
         return Ok(());
     }
@@ -100,11 +115,11 @@ pub fn remove_item(item: &AIItem, dry_run: bool) -> Result<()> {
             // Uninstall via package manager if possible
             if let Some(manager) = detect_package_manager(&item.name) {
                 match manager.as_str() {
-                    "cargo" => run("cargo", &["uninstall", &item.name]),
-                    "npm" => run("npm", &["uninstall", "-g", &item.name]),
-                    "pip" => run("pip3", &["uninstall", "-y", &item.name])
-                        .or_else(|_| run("pip", &["uninstall", "-y", &item.name])),
-                    "brew" => run("brew", &["uninstall", &item.name]),
+                    "cargo" => run("cargo", &["uninstall", &item.name], on_line),
+                    "npm" => run("npm", &["uninstall", "-g", &item.name], on_line),
+                    "pip" => run("pip3", &["uninstall", "-y", &item.name], on_line)
+                        .or_else(|_| run("pip", &["uninstall", "-y", &item.name], on_line)),
+                    "brew" => run("brew", &["uninstall", &item.name], on_line),
                     _ => {
                         // Manual binary removal
                         if item.path.exists() {
@@ -466,12 +481,9 @@ fn mark_duplicates(items: &mut [AIItem]) {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-fn run(cmd: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(cmd).args(args).status()?;
-    if !status.success() {
-        bail!("{} {} failed", cmd, args.join(" "));
-    }
-    Ok(())
+fn run(cmd: &str, args: &[&str], on_line: &mut dyn FnMut(String)) -> Result<()> {
+    // Captured, never inherited: child output must not paint over the TUI.
+    crate::runner::run_captured(cmd, args, on_line)
 }
 
 fn is_executable(path: &Path) -> bool {

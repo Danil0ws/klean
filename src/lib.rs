@@ -10,6 +10,7 @@ pub mod ia;
 pub mod ignore;
 pub mod patterns;
 pub mod plugins;
+pub mod runner;
 pub mod scanner;
 pub mod trash;
 pub mod tui;

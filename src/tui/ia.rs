@@ -12,22 +12,23 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, TableState},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, TableState},
     Frame, Terminal,
 };
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{LoadingFeed, Tui};
-use crate::ia::{remove_item, scan_all_with_progress, AIItem, AIType};
+use super::{LoadingFeed, RemoveFeed, Tui};
+use crate::ia::{remove_item_with_log, scan_all_with_progress, AIItem, AIType};
 
 pub struct IAReport {
     pub removed: usize,
     pub freed: u64,
+    /// Esc pressed: caller returns to the menu instead of exiting.
+    pub back_to_menu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,10 +45,9 @@ struct State {
     selected: BTreeSet<usize>,
     table: TableState,
     ui: UiState,
-    remove_log: Vec<String>,
-    remove_idx: usize,
+    remove_feed: Option<Arc<Mutex<RemoveFeed>>>,
+    esc_to_menu: bool,
     report: IAReport,
-    sort_by_size: bool,
     filter: FilterMode,
     search: String,
     search_mode: bool,
@@ -72,13 +72,13 @@ impl State {
             selected: BTreeSet::new(),
             table,
             ui: UiState::Scanning,
-            remove_log: Vec::new(),
-            remove_idx: 0,
+            remove_feed: None,
+            esc_to_menu: false,
             report: IAReport {
                 removed: 0,
                 freed: 0,
+                back_to_menu: false,
             },
-            sort_by_size: false,
             filter: FilterMode::All,
             search: String::new(),
             search_mode: false,
@@ -181,16 +181,12 @@ impl State {
     }
 
     fn sort_items(&mut self) {
-        if self.sort_by_size {
-            self.items.sort_by_key(|p| Reverse(p.size_bytes));
-        } else {
-            self.items.sort_by(|a, b| {
-                a.item_type
-                    .label()
-                    .cmp(b.item_type.label())
-                    .then(a.name.cmp(&b.name))
-            });
-        }
+        // Always biggest first — the artifact-screen order.
+        self.items.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         self.selected.clear();
         self.table.select(if self.filtered_items().is_empty() {
             None
@@ -251,6 +247,9 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
+    // Fresh buffer diffs against blank; without clear, the previous
+    // screen bleeds through every cell the new frame leaves empty.
+    terminal.clear()?;
 
     loop {
         terminal.draw(|f| render(f, &mut state))?;
@@ -266,36 +265,25 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
             }
         }
 
-        // Step through removal without blocking
+        // Removal runs on a worker; fold its feed in when finished.
         if state.ui == UiState::Removing {
-            let targets = state.selected_items();
-            if state.remove_idx < targets.len() {
-                let item = targets[state.remove_idx].clone();
-                match remove_item(&item, dry_run) {
-                    Ok(_) => {
-                        state.report.removed += 1;
-                        state.report.freed += item.size_bytes;
-                        state.remove_log.push(format!(
-                            "✓ {} {} ({})",
-                            item.item_type.icon(),
-                            item.name,
-                            item.version
-                        ));
-                    }
-                    Err(e) => {
-                        state.remove_log.push(format!(
-                            "✗ {} {} — {}",
-                            item.item_type.icon(),
-                            item.name,
-                            e
-                        ));
-                    }
+            let finished = state
+                .remove_feed
+                .as_ref()
+                .map(|f| f.lock().unwrap().finished)
+                .unwrap_or(true);
+            if finished {
+                if let Some(feed) = state.remove_feed.take() {
+                    let feed = feed.lock().unwrap();
+                    state.report.removed = feed.removed;
+                    state.report.freed = feed.freed;
                 }
-                state.remove_idx += 1;
-            } else {
+                if state.esc_to_menu {
+                    state.report.back_to_menu = true;
+                    return Ok(state.report);
+                }
                 state.ui = UiState::Done;
             }
-            continue;
         }
 
         if !event::poll(Duration::from_millis(100))? {
@@ -304,14 +292,14 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
 
         if let Event::Key(key) = event::read()? {
             match state.ui {
-                UiState::Scanning => {
-                    if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
-                        return Ok(IAReport {
-                            removed: 0,
-                            freed: 0,
-                        });
+                UiState::Scanning => match key.code {
+                    KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
                     }
-                }
+                    KeyCode::Char('q') => return Ok(state.report),
+                    _ => {}
+                },
                 UiState::Listing => {
                     if state.search_mode {
                         match key.code {
@@ -330,7 +318,11 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
                         }
                     } else {
                         match key.code {
-                            KeyCode::Char('q') | KeyCode::Esc => return Ok(state.report),
+                            KeyCode::Esc => {
+                                state.report.back_to_menu = true;
+                                return Ok(state.report);
+                            }
+                            KeyCode::Char('q') => return Ok(state.report),
                             KeyCode::Char('/') => {
                                 state.search_mode = true;
                             }
@@ -341,10 +333,6 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
                             KeyCode::Char('I') => state.invert_selection(),
                             KeyCode::Char('D') => state.select_none(),
                             KeyCode::Char('d') => state.select_all_duplicates(),
-                            KeyCode::Char('s') => {
-                                state.sort_by_size = !state.sort_by_size;
-                                state.sort_items();
-                            }
                             KeyCode::Char('f') => state.cycle_filter(),
                             KeyCode::Enter if !state.selected.is_empty() => {
                                 state.ui = UiState::Confirming;
@@ -355,19 +343,71 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
                 }
                 UiState::Confirming => match key.code {
                     KeyCode::Char('y') | KeyCode::Enter => {
-                        state.ui = UiState::Removing;
-                        state.remove_idx = 0;
+                        start_removal(&mut state, dry_run);
                     }
                     KeyCode::Char('n') | KeyCode::Esc => {
                         state.ui = UiState::Listing;
                     }
                     _ => {}
                 },
-                UiState::Done => return Ok(state.report),
-                UiState::Removing => {}
+                UiState::Done => match key.code {
+                    KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
+                    }
+                    KeyCode::Enter | KeyCode::Char('q') => return Ok(state.report),
+                    _ => {}
+                },
+                UiState::Removing => {
+                    if key.code == KeyCode::Esc {
+                        state.esc_to_menu = true;
+                    }
+                }
             }
         }
     }
+}
+
+/// Spawn the removal worker: captured output streams into the feed the
+/// Removing/Log screen renders. Nothing writes to the terminal directly.
+fn start_removal(state: &mut State, dry_run: bool) {
+    let targets = state.selected_items();
+    let feed = Arc::new(Mutex::new(RemoveFeed::new(targets.len())));
+    state.remove_feed = Some(Arc::clone(&feed));
+    state.esc_to_menu = false;
+    state.ui = UiState::Removing;
+    std::thread::spawn(move || {
+        for item in &targets {
+            {
+                let mut feed = feed.lock().unwrap();
+                feed.push(format!(
+                    "$ remove {} ({})",
+                    item.name,
+                    item.item_type.label()
+                ));
+            }
+            let log_feed = Arc::clone(&feed);
+            let result = remove_item_with_log(item, dry_run, &mut |line| {
+                log_feed.lock().unwrap().push(format!("  {line}"));
+            });
+            let mut feed = feed.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    feed.removed += 1;
+                    feed.freed += item.size_bytes;
+                    feed.push(format!(
+                        "✓ {} {} ({})",
+                        item.item_type.icon(),
+                        item.name,
+                        item.version
+                    ));
+                }
+                Err(e) => feed.push(format!("✗ {} {} — {e}", item.item_type.icon(), item.name)),
+            }
+            feed.done += 1;
+        }
+        feed.lock().unwrap().finished = true;
+    });
 }
 
 // ── rendering ─────────────────────────────────────────────────────────────────
@@ -394,8 +434,21 @@ fn render(f: &mut Frame, state: &mut State) {
             render_list(f, state, chunks[0]);
             render_confirm_dialog(f, state, size);
         }
-        UiState::Removing => render_removing(f, state, chunks[0]),
-        UiState::Done => render_done(f, state, chunks[0]),
+        UiState::Removing => {
+            if let Some(feed) = &state.remove_feed {
+                let feed = feed.lock().unwrap();
+                Tui::render_removing(f, chunks[0], "AI items", &feed);
+            }
+        }
+        UiState::Done => Tui::render_done(
+            f,
+            chunks[0],
+            format!(
+                "{} AI item(s) removed · {} freed",
+                state.report.removed,
+                Tui::bytes(state.report.freed)
+            ),
+        ),
     }
     let filtered = state.filtered_items();
     let total: u64 = filtered.iter().map(|i| i.size_bytes).sum();
@@ -407,7 +460,9 @@ fn render(f: &mut Frame, state: &mut State) {
         FilterMode::MCPServers => "mcp",
         FilterMode::Duplicates => "dupes",
     };
-    let note = if state.search_mode {
+    let note = if state.ui == UiState::Removing {
+        Some("removing… output captured in the log · Esc — menu when finished".to_string())
+    } else if state.search_mode {
         Some(format!("search: {} (Enter/Esc to finish)", state.search))
     } else {
         let dupes = filtered.iter().filter(|i| i.is_duplicate).count();
@@ -420,16 +475,11 @@ fn render(f: &mut Frame, state: &mut State) {
             }
         ))
     };
-    let sort_label = if state.sort_by_size {
-        "↕size"
-    } else {
-        "↕type"
-    };
     Tui::render_pattern_footer(
         f,
         chunks[1],
         "clean",
-        &[("S", sort_label), ("F", "filter"), ("/", "search")],
+        &[("F", "filter"), ("/", "search")],
         state.selected.len(),
         selected_size,
         total,
@@ -579,53 +629,4 @@ fn render_confirm_dialog(f: &mut Frame, state: &State, area: Rect) {
         )
         .style(Style::default().fg(Color::White));
     f.render_widget(dialog, dialog_area);
-}
-
-fn render_removing(f: &mut Frame, state: &State, area: Rect) {
-    let total = state.selected.len();
-    let done = state.remove_idx.min(total);
-    let percent = done
-        .checked_div(total)
-        .map(|v| (v * 100) as u16)
-        .unwrap_or(100);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
-        .split(area);
-
-    let gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title(" Removing "))
-        .gauge_style(Style::default().fg(Color::Red))
-        .percent(percent)
-        .label(format!("{}/{}", done, total));
-    f.render_widget(gauge, chunks[0]);
-
-    let visible = chunks[1].height.saturating_sub(2) as usize;
-    let log_lines: Vec<Line> = state
-        .remove_log
-        .iter()
-        .rev()
-        .take(visible)
-        .map(|l| Line::from(l.as_str()))
-        .collect();
-    let log =
-        Paragraph::new(log_lines).block(Block::default().borders(Borders::ALL).title(" Log "));
-    f.render_widget(log, chunks[1]);
-}
-
-fn render_done(f: &mut Frame, state: &State, area: Rect) {
-    let freed = if state.report.freed > 0 {
-        format_size(state.report.freed, humansize::BINARY)
-    } else {
-        "—".to_string()
-    };
-    let text = format!(
-        "\n\n  ✓ {} AI item(s) removed  •  {} freed\n\n  Press any key to exit.",
-        state.report.removed, freed
-    );
-    let p = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title(" Done "))
-        .style(Style::default().fg(Color::Green));
-    f.render_widget(p, area);
 }

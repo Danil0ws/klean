@@ -4,7 +4,7 @@
 //! Docker is intentionally excluded: pruning images/volumes is not a cache
 //! cleanup and can destroy state the user still needs.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -178,20 +178,29 @@ pub fn scan_caches() -> Vec<CacheEntry> {
 /// exists it is used; if the binary is missing we fall back to removing the
 /// cache directory itself (never anything outside the detected path).
 pub fn clean_cache(entry: &CacheEntry, dry_run: bool) -> Result<()> {
+    clean_cache_with_log(entry, dry_run, &mut |_| {})
+}
+
+/// Same, streaming captured command output line by line (TUI log panel).
+pub fn clean_cache_with_log(
+    entry: &CacheEntry,
+    dry_run: bool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<()> {
     if dry_run {
         return Ok(());
     }
     if let Some((bin, args)) = entry.command {
-        match Command::new(bin).args(args).output() {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
-                bail!(
-                    "{bin} {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )
-            }
-            Err(_) => {} // binary not installed: fall through to removal
+        // Captured, never inherited: output must not paint over the TUI.
+        // A missing binary falls through to removing the directory itself.
+        let available = Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok();
+        if available {
+            return crate::runner::run_captured(bin, args, on_line);
         }
     }
     if entry.path.is_dir() {

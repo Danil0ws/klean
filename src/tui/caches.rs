@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, TableState},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, TableState},
     Frame, Terminal,
 };
 use std::collections::BTreeSet;
@@ -23,12 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{LoadingFeed, Tui};
-use crate::caches::{clean_cache, home_dir, scan_caches_with_progress, CacheEntry};
+use super::{LoadingFeed, RemoveFeed, Tui};
+use crate::caches::{clean_cache_with_log, home_dir, scan_caches_with_progress, CacheEntry};
 
 pub struct CachesReport {
     pub removed: usize,
     pub freed: u64,
+    /// Esc pressed: caller returns to the menu instead of exiting.
+    pub back_to_menu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,8 +47,8 @@ struct State {
     selected: BTreeSet<usize>,
     table: TableState,
     ui: UiState,
-    remove_log: Vec<String>,
-    remove_idx: usize,
+    remove_feed: Option<Arc<Mutex<RemoveFeed>>>,
+    esc_to_menu: bool,
     report: CachesReport,
     feed: Arc<Mutex<LoadingFeed>>,
 }
@@ -60,11 +62,12 @@ impl State {
             selected: BTreeSet::new(),
             table,
             ui: UiState::Scanning,
-            remove_log: Vec::new(),
-            remove_idx: 0,
+            remove_feed: None,
+            esc_to_menu: false,
             report: CachesReport {
                 removed: 0,
                 freed: 0,
+                back_to_menu: false,
             },
             feed: Arc::new(Mutex::new(LoadingFeed::new(
                 "reading tool caches",
@@ -147,38 +150,47 @@ pub fn run_caches(dry_run: bool) -> Result<CachesReport> {
     let _guard = TermGuard;
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
+    // Fresh buffer diffs against blank; without clear, the previous
+    // screen bleeds through every cell the new frame leaves empty.
+    terminal.clear()?;
 
     loop {
         terminal.draw(|f| render(f, &mut state))?;
 
         if state.ui == UiState::Scanning && scan_done.load(Ordering::SeqCst) {
             if let Ok(mut guard) = scan_result.lock() {
-                if let Some(entries) = guard.take() {
+                if let Some(mut entries) = guard.take() {
+                    // Always biggest first — the artifact-screen order.
+                    entries.sort_by(|a, b| {
+                        b.size_bytes
+                            .cmp(&a.size_bytes)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
                     state.entries = entries;
                     state.ui = UiState::Listing;
                 }
             }
         }
 
+        // Cleaning runs on a worker; fold its feed in when finished.
         if state.ui == UiState::Removing {
-            let targets = state.selected_entries();
-            if state.remove_idx < targets.len() {
-                let entry = targets[state.remove_idx].clone();
-                match clean_cache(&entry, dry_run) {
-                    Ok(_) => {
-                        state.report.removed += 1;
-                        state.report.freed += entry.size_bytes;
-                        state
-                            .remove_log
-                            .push(format!("✓ {} — {}", entry.name, entry.action));
-                    }
-                    Err(e) => state.remove_log.push(format!("✗ {} — {e}", entry.name)),
+            let finished = state
+                .remove_feed
+                .as_ref()
+                .map(|f| f.lock().unwrap().finished)
+                .unwrap_or(true);
+            if finished {
+                if let Some(feed) = state.remove_feed.take() {
+                    let feed = feed.lock().unwrap();
+                    state.report.removed = feed.removed;
+                    state.report.freed = feed.freed;
                 }
-                state.remove_idx += 1;
-            } else {
+                if state.esc_to_menu {
+                    state.report.back_to_menu = true;
+                    return Ok(state.report);
+                }
                 state.ui = UiState::Done;
             }
-            continue;
         }
 
         if !event::poll(Duration::from_millis(100))? {
@@ -186,16 +198,20 @@ pub fn run_caches(dry_run: bool) -> Result<CachesReport> {
         }
         if let Event::Key(key) = event::read()? {
             match state.ui {
-                UiState::Scanning => {
-                    if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
-                        return Ok(CachesReport {
-                            removed: 0,
-                            freed: 0,
-                        });
+                UiState::Scanning => match key.code {
+                    KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
                     }
-                }
+                    KeyCode::Char('q') => return Ok(state.report),
+                    _ => {}
+                },
                 UiState::Listing => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(state.report),
+                    KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
+                    }
+                    KeyCode::Char('q') => return Ok(state.report),
                     KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
                     KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
                     KeyCode::Char(' ') => state.toggle_current(),
@@ -209,17 +225,60 @@ pub fn run_caches(dry_run: bool) -> Result<CachesReport> {
                 },
                 UiState::Confirming => match key.code {
                     KeyCode::Char('y') | KeyCode::Enter => {
-                        state.ui = UiState::Removing;
-                        state.remove_idx = 0;
+                        start_removal(&mut state, dry_run);
                     }
                     KeyCode::Char('n') | KeyCode::Esc => state.ui = UiState::Listing,
                     _ => {}
                 },
-                UiState::Done => return Ok(state.report),
-                UiState::Removing => {}
+                UiState::Done => match key.code {
+                    KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
+                    }
+                    KeyCode::Enter | KeyCode::Char('q') => return Ok(state.report),
+                    _ => {}
+                },
+                UiState::Removing => {
+                    if key.code == KeyCode::Esc {
+                        state.esc_to_menu = true;
+                    }
+                }
             }
         }
     }
+}
+
+/// Spawn the cleaning worker: captured output streams into the feed the
+/// Removing/Log screen renders. Nothing writes to the terminal directly.
+fn start_removal(state: &mut State, dry_run: bool) {
+    let targets = state.selected_entries();
+    let feed = Arc::new(Mutex::new(RemoveFeed::new(targets.len())));
+    state.remove_feed = Some(Arc::clone(&feed));
+    state.esc_to_menu = false;
+    state.ui = UiState::Removing;
+    std::thread::spawn(move || {
+        for entry in &targets {
+            {
+                let mut feed = feed.lock().unwrap();
+                feed.push(format!("$ {} — {}", entry.name, entry.action));
+            }
+            let log_feed = Arc::clone(&feed);
+            let result = clean_cache_with_log(entry, dry_run, &mut |line| {
+                log_feed.lock().unwrap().push(format!("  {line}"));
+            });
+            let mut feed = feed.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    feed.removed += 1;
+                    feed.freed += entry.size_bytes;
+                    feed.push(format!("✓ {} — {}", entry.name, entry.action));
+                }
+                Err(e) => feed.push(format!("✗ {} — {e}", entry.name)),
+            }
+            feed.done += 1;
+        }
+        feed.lock().unwrap().finished = true;
+    });
 }
 
 fn render(f: &mut Frame, state: &mut State) {
@@ -244,8 +303,21 @@ fn render(f: &mut Frame, state: &mut State) {
             render_list(f, state, chunks[0]);
             render_confirm_dialog(f, state, size);
         }
-        UiState::Removing => render_removing(f, state, chunks[0]),
-        UiState::Done => render_done(f, state, chunks[0]),
+        UiState::Removing => {
+            if let Some(feed) = &state.remove_feed {
+                let feed = feed.lock().unwrap();
+                Tui::render_removing(f, chunks[0], "caches", &feed);
+            }
+        }
+        UiState::Done => Tui::render_done(
+            f,
+            chunks[0],
+            format!(
+                "{} cache(s) cleaned · {} freed",
+                state.report.removed,
+                Tui::bytes(state.report.freed)
+            ),
+        ),
     }
     let total: u64 = state.entries.iter().map(|e| e.size_bytes).sum();
     let selected_size: u64 = state.selected_entries().iter().map(|e| e.size_bytes).sum();
@@ -257,7 +329,8 @@ fn render(f: &mut Frame, state: &mut State) {
         state.selected.len(),
         selected_size,
         total,
-        None,
+        (state.ui == UiState::Removing)
+            .then(|| "cleaning… output captured in the log · Esc — menu when finished".to_string()),
     );
 }
 
@@ -375,43 +448,4 @@ fn render_confirm_dialog(f: &mut Frame, state: &State, area: Rect) {
         )
         .style(Style::default().fg(Color::White));
     f.render_widget(dialog, dialog_area);
-}
-
-fn render_removing(f: &mut Frame, state: &State, area: Rect) {
-    let total = state.selected.len();
-    let done = state.remove_idx.min(total);
-    let percent = (done * 100).checked_div(total).unwrap_or(100) as u16;
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
-        .split(area);
-    let gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title(" Cleaning "))
-        .gauge_style(Style::default().fg(Color::Red))
-        .percent(percent)
-        .label(format!("{done}/{total}"));
-    f.render_widget(gauge, chunks[0]);
-    let visible = chunks[1].height.saturating_sub(2) as usize;
-    let log_lines: Vec<Line> = state
-        .remove_log
-        .iter()
-        .rev()
-        .take(visible)
-        .map(|l| Line::from(l.as_str()))
-        .collect();
-    let log =
-        Paragraph::new(log_lines).block(Block::default().borders(Borders::ALL).title(" Log "));
-    f.render_widget(log, chunks[1]);
-}
-
-fn render_done(f: &mut Frame, state: &State, area: Rect) {
-    let text = format!(
-        "\n\n  ✓ {} cache(s) cleaned  •  {} freed\n\n  Press any key to exit.",
-        state.report.removed,
-        Tui::bytes(state.report.freed)
-    );
-    let p = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title(" Done "))
-        .style(Style::default().fg(Color::Green));
-    f.render_widget(p, area);
 }

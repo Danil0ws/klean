@@ -154,6 +154,9 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::Globals => {
                     let report = run_globals(cli.dry_run)?;
+                    if report.back_to_menu {
+                        continue;
+                    }
                     if report.removed > 0 && !cli.quiet {
                         println!(
                             "✓ {} package(s) removed{}",
@@ -172,6 +175,9 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::IA => {
                     let report = klean::tui::run_ia(cli.dry_run)?;
+                    if report.back_to_menu {
+                        continue;
+                    }
                     if report.removed > 0 && !cli.quiet {
                         println!(
                             "✓ {} AI item(s) removed{}",
@@ -190,6 +196,9 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::Caches => {
                     let report = run_caches(cli.dry_run)?;
+                    if report.back_to_menu {
+                        continue;
+                    }
                     if report.removed > 0 && !cli.quiet {
                         println!(
                             "✓ {} cache(s) cleaned — {} freed",

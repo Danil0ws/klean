@@ -118,6 +118,9 @@ pub fn run_menu(version: &str) -> Result<MenuChoice> {
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
+    // Fresh buffer diffs against blank; without clear, the previous
+    // screen bleeds through every cell the new frame leaves empty.
+    terminal.clear()?;
     let mut state = State {
         cursor: 0,
         version_info,

@@ -89,6 +89,12 @@ pub fn scan_all_with_progress(mut progress: impl FnMut(usize, &str)) -> Vec<Glob
         progress(i + 1, name);
         packages.extend(scan());
     }
+    // Always biggest first.
+    packages.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     packages
 }
 
@@ -110,15 +116,24 @@ pub fn check_updates(packages: &[GlobalPackage]) -> HashMap<String, String> {
 
 /// Uninstall a package (noop when dry_run is true).
 pub fn uninstall(pkg: &GlobalPackage, dry_run: bool) -> Result<()> {
+    uninstall_with_log(pkg, dry_run, &mut |_| {})
+}
+
+/// Same, streaming captured command output line by line (TUI log panel).
+pub fn uninstall_with_log(
+    pkg: &GlobalPackage,
+    dry_run: bool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<()> {
     if dry_run {
         return Ok(());
     }
     match pkg.manager {
-        Manager::Npm => run("npm", &["uninstall", "-g", &pkg.name]),
-        Manager::Cargo => run("cargo", &["uninstall", &pkg.name]),
-        Manager::Pip => run("pip3", &["uninstall", "-y", &pkg.name])
-            .or_else(|_| run("pip", &["uninstall", "-y", &pkg.name])),
-        Manager::Brew => run("brew", &["uninstall", &pkg.name]),
+        Manager::Npm => run("npm", &["uninstall", "-g", &pkg.name], on_line),
+        Manager::Cargo => run("cargo", &["uninstall", &pkg.name], on_line),
+        Manager::Pip => run("pip3", &["uninstall", "-y", &pkg.name], on_line)
+            .or_else(|_| run("pip", &["uninstall", "-y", &pkg.name], on_line)),
+        Manager::Brew => run("brew", &["uninstall", &pkg.name], on_line),
         Manager::Binary => {
             let home = home_dir().unwrap_or_else(|| PathBuf::from("/"));
             let candidates = [
@@ -151,15 +166,23 @@ pub fn uninstall(pkg: &GlobalPackage, dry_run: bool) -> Result<()> {
 
 /// Update a package to the latest version.
 pub fn update_package(pkg: &GlobalPackage, dry_run: bool) -> Result<()> {
+    update_package_with_log(pkg, dry_run, &mut |_| {})
+}
+
+pub fn update_package_with_log(
+    pkg: &GlobalPackage,
+    dry_run: bool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<()> {
     if dry_run {
         return Ok(());
     }
     match pkg.manager {
-        Manager::Npm => run("npm", &["install", "-g", &pkg.name]),
-        Manager::Cargo => run("cargo", &["install", &pkg.name]),
-        Manager::Pip => run("pip3", &["install", "--upgrade", &pkg.name])
-            .or_else(|_| run("pip", &["install", "--upgrade", &pkg.name])),
-        Manager::Brew => run("brew", &["upgrade", &pkg.name]),
+        Manager::Npm => run("npm", &["install", "-g", &pkg.name], on_line),
+        Manager::Cargo => run("cargo", &["install", &pkg.name], on_line),
+        Manager::Pip => run("pip3", &["install", "--upgrade", &pkg.name], on_line)
+            .or_else(|_| run("pip", &["install", "--upgrade", &pkg.name], on_line)),
+        Manager::Brew => run("brew", &["upgrade", &pkg.name], on_line),
         Manager::Binary => bail!("auto-update not supported for binary packages"),
         Manager::Runtime => bail!("auto-update not supported for runtime versions"),
     }
@@ -167,12 +190,9 @@ pub fn update_package(pkg: &GlobalPackage, dry_run: bool) -> Result<()> {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-fn run(cmd: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(cmd).args(args).status()?;
-    if !status.success() {
-        bail!("{} {} failed", cmd, args.join(" "));
-    }
-    Ok(())
+fn run(cmd: &str, args: &[&str], on_line: &mut dyn FnMut(String)) -> Result<()> {
+    // Captured, never inherited: child output must not paint over the TUI.
+    crate::runner::run_captured(cmd, args, on_line)
 }
 
 fn make_pkg(name: String, version: String, manager: Manager, size_bytes: u64) -> GlobalPackage {
