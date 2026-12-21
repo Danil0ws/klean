@@ -7,14 +7,14 @@ the release `SHA256SUMS` and installs to `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danil0ws/klean/main/scripts/install.sh | sh
-# options: --version v1.8.7  --prefix /usr/local/bin  --dry-run
+# options: --version v1.8.8  --prefix /usr/local/bin  --dry-run
 ```
 
 Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/danil0ws/klean/main/scripts/install.ps1 | iex
-# options: -Version v1.8.7  -Prefix C:\Tools\klean  -DryRun
+# options: -Version v1.8.8  -Prefix C:\Tools\klean  -DryRun
 ```
 
 ## Package Manager Installation Methods

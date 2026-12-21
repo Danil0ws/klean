@@ -10,7 +10,10 @@ use klean::patterns::get_default_patterns;
 use klean::plugins;
 use klean::scanner::{parse_size, Artifact, ArtifactScanner, ProjectGroup, ScanOutcome};
 use klean::trash;
-use klean::tui::{run_caches, run_globals, run_menu, CleanContext, InteractiveMode, MenuChoice};
+use klean::tui::{
+    run_caches, run_globals, run_menu, run_stats, run_undo, CleanContext, InteractiveMode,
+    MenuChoice,
+};
 use klean::update;
 use klean::watch::{self, WatchOptions};
 use klean::web::{self, WebConfig};
@@ -38,7 +41,11 @@ fn main() -> Result<()> {
     match mode {
         Mode::Stats => {
             let path = history::history_path()?;
-            return history::print_stats(&path, cli.json);
+            if cli.json || !std::io::stdout().is_terminal() {
+                return history::print_stats(&path, cli.json);
+            }
+            run_stats(&path)?;
+            return Ok(());
         }
         Mode::Plugins => return list_plugins(&cli),
         Mode::Undo => return undo_last(),
@@ -150,10 +157,26 @@ fn main() -> Result<()> {
                 MenuChoice::Quit => return Ok(()),
                 MenuChoice::Stats => {
                     let path = history::history_path()?;
-                    return history::print_stats(&path, cli.json);
+                    if cli.json {
+                        return history::print_stats(&path, cli.json);
+                    }
+                    if run_stats(&path)? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                MenuChoice::Undo => {
+                    if run_undo()? {
+                        continue;
+                    }
+                    return Ok(());
                 }
                 MenuChoice::Globals => {
                     let report = run_globals(cli.dry_run)?;
+                    if report.open_undo {
+                        run_undo()?;
+                        continue;
+                    }
                     if report.back_to_menu {
                         continue;
                     }
@@ -175,6 +198,10 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::IA => {
                     let report = klean::tui::run_ia(cli.dry_run)?;
+                    if report.open_undo {
+                        run_undo()?;
+                        continue;
+                    }
                     if report.back_to_menu {
                         continue;
                     }
@@ -196,6 +223,10 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::Caches => {
                     let report = run_caches(cli.dry_run)?;
+                    if report.open_undo {
+                        run_undo()?;
+                        continue;
+                    }
                     if report.back_to_menu {
                         continue;
                     }

@@ -31,6 +31,8 @@ pub struct CachesReport {
     pub freed: u64,
     /// Esc pressed: caller returns to the menu instead of exiting.
     pub back_to_menu: bool,
+    /// U on the Done screen: caller opens the undo TUI, then the menu.
+    pub open_undo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,7 @@ impl State {
                 removed: 0,
                 freed: 0,
                 back_to_menu: false,
+                open_undo: false,
             },
             feed: Arc::new(Mutex::new(LoadingFeed::new(
                 "reading tool caches",
@@ -232,6 +235,11 @@ pub fn run_caches(dry_run: bool) -> Result<CachesReport> {
                 },
                 UiState::Done => match key.code {
                     KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        state.report.open_undo = true;
                         state.report.back_to_menu = true;
                         return Ok(state.report);
                     }

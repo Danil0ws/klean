@@ -28,6 +28,7 @@ pub enum MenuChoice {
     IA,
     Caches,
     Stats,
+    Undo,
     Update,
     Quit,
 }
@@ -64,6 +65,7 @@ const BASE_ITEMS: &[(MenuChoice, &str, &str)] = &[
         "uv, npm, cargo, Maven, Gradle, …",
     ),
     (MenuChoice::Stats, "Statistics", "cleanup history"),
+    (MenuChoice::Undo, "Undo", "restore from trash"),
     (MenuChoice::Quit, "Quit", ""),
 ];
 
@@ -150,14 +152,12 @@ pub fn run_menu(version: &str) -> Result<MenuChoice> {
                         state.cursor += 1;
                     }
                 }
-                KeyCode::Char('1') => return Ok(MenuChoice::Clean),
-                KeyCode::Char('2') => return Ok(MenuChoice::Globals),
-                KeyCode::Char('3') => return Ok(MenuChoice::IA),
-                KeyCode::Char('4') => return Ok(MenuChoice::Caches),
-                KeyCode::Char('5') => return Ok(MenuChoice::Stats),
-                KeyCode::Char('6') if !has_update => return Ok(MenuChoice::Quit),
-                KeyCode::Char('6') if has_update => return Ok(MenuChoice::Update),
-                KeyCode::Char('7') if has_update => return Ok(MenuChoice::Quit),
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    let idx = c as usize - '1' as usize;
+                    if idx < menu_len {
+                        return Ok(item_at(idx, has_update));
+                    }
+                }
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(MenuChoice::Quit),
                 KeyCode::Enter => {
                     let choice = item_at(state.cursor, has_update);
@@ -307,11 +307,11 @@ fn render(f: &mut Frame, state: &State, version: &str, vi: Option<&VersionInfo>)
         })
         .collect();
 
-    let shortcut_max = if has_update { "1-6" } else { "1-5" };
+    let shortcut_max = format!("1-{}", total_items);
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         format!(
-            "  ↑↓/jk navigate   Enter select   {} quick-access",
+            "  ↑↓/jk navigate   Enter select   {} quick-access   Esc quit",
             shortcut_max
         ),
         Style::default().fg(Color::DarkGray),

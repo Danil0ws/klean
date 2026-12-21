@@ -184,6 +184,73 @@ pub fn print_stats(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Aggregated view shared by the text report and the stats TUI.
+pub struct Stats {
+    pub runs: Vec<Run>,
+    pub total: u64,
+    /// (root, freed, runs), biggest first.
+    pub projects: Vec<(String, u64, usize)>,
+    /// (YYYY-MM, freed, runs), chronological.
+    pub months: Vec<(String, u64, usize)>,
+    /// (action, freed, runs), biggest first.
+    pub actions: Vec<(String, u64, usize)>,
+}
+
+impl Stats {
+    pub fn average(&self) -> u64 {
+        if self.runs.is_empty() {
+            0
+        } else {
+            self.total / self.runs.len() as u64
+        }
+    }
+    pub fn biggest(&self) -> Option<&Run> {
+        self.runs.iter().max_by_key(|r| r.freed)
+    }
+}
+
+pub fn aggregate(runs: Vec<Run>) -> Stats {
+    let total: u64 = runs.iter().map(|r| r.freed).sum();
+    let mut projects: Vec<(String, u64, usize)> = Vec::new();
+    let mut months: Vec<(String, u64, usize)> = Vec::new();
+    let mut actions: Vec<(String, u64, usize)> = Vec::new();
+    for run in &runs {
+        bump(&mut projects, &run.root, run.freed);
+        let month = chrono::DateTime::from_timestamp(run.at, 0)
+            .map(|dt| dt.format("%Y-%m").to_string())
+            .unwrap_or_else(|| "?".to_string());
+        bump(&mut months, &month, run.freed);
+        bump(&mut actions, &run.action, run.freed);
+    }
+    projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    months.sort_by(|a, b| a.0.cmp(&b.0));
+    actions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Stats {
+        runs,
+        total,
+        projects,
+        months,
+        actions,
+    }
+}
+
+fn bump(list: &mut Vec<(String, u64, usize)>, key: &str, freed: u64) {
+    match list.iter_mut().find(|(k, _, _)| k == key) {
+        Some(entry) => {
+            entry.1 += freed;
+            entry.2 += 1;
+        }
+        None => list.push((key.to_string(), freed, 1)),
+    }
+}
+
+pub fn run_timestamp(run: &Run) -> String {
+    timestamp(run.at)
+}
+pub fn run_size(bytes: u64) -> String {
+    size(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +272,27 @@ mod tests {
         assert_eq!(runs.iter().map(|r| r.freed).sum::<u64>(), 5120);
 
         std::env::remove_var("KLEAN_HISTORY");
+    }
+
+    #[test]
+    fn aggregate_orders_projects_biggest_first_and_buckets_months() {
+        let run = |at, root: &str, freed| Run {
+            at,
+            action: "delete".to_string(),
+            freed,
+            items: 1,
+            projects: 1,
+            root: root.to_string(),
+        };
+        let stats = aggregate(vec![
+            run(1_700_000_000, "/a", 100),
+            run(1_700_100_000, "/b", 900),
+            run(1_703_000_000, "/a", 300),
+        ]);
+        assert_eq!(stats.total, 1300);
+        assert_eq!(stats.projects[0].0, "/b");
+        assert_eq!(stats.projects[1], ("/a".to_string(), 400, 2));
+        assert_eq!(stats.months.len(), 2);
+        assert_eq!(stats.biggest().unwrap().freed, 900);
     }
 }

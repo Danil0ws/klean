@@ -265,6 +265,94 @@ pub fn human_age(secs: u64) -> String {
     }
 }
 
+/// One trash session with its journal entries, for the undo TUI.
+pub struct SessionDetail {
+    pub stamp: u64,
+    pub age_secs: u64,
+    pub bytes: u64,
+    /// (original path, size), biggest first.
+    pub entries: Vec<(PathBuf, u64)>,
+}
+
+/// All sessions, newest first.
+pub fn list_sessions() -> Result<Vec<SessionDetail>> {
+    let root = trash_root()?;
+    let mut sessions = Vec::new();
+    for dir in session_dirs(&root)? {
+        let stamp = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut entries: Vec<(PathBuf, u64)> = Vec::new();
+        for line in fs::read_to_string(dir.join(JOURNAL))?.lines() {
+            let mut fields = line.split('\t');
+            if let (Some(_), Some(original), size) = (fields.next(), fields.next(), fields.next()) {
+                entries.push((
+                    PathBuf::from(original),
+                    size.unwrap_or("0").parse().unwrap_or(0),
+                ));
+            }
+        }
+        entries.sort_by_key(|e| std::cmp::Reverse(e.1));
+        let bytes = entries.iter().map(|e| e.1).sum();
+        sessions.push(SessionDetail {
+            stamp,
+            age_secs: age_of(&dir).unwrap_or(0),
+            bytes,
+            entries,
+        });
+    }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.stamp));
+    Ok(sessions)
+}
+
+/// Restores one specific session by stamp (the undo TUI picks any, not
+/// only the newest).
+pub fn undo_session(stamp: u64) -> Result<Option<UndoReport>> {
+    let session = trash_root()?.join(stamp.to_string());
+    if !session.join(JOURNAL).exists() {
+        return Ok(None);
+    }
+    let mut report = UndoReport::default();
+    let mut leftovers = String::new();
+    for line in fs::read_to_string(session.join(JOURNAL))?.lines() {
+        let mut fields = line.split('\t');
+        let (Some(stored), Some(original), size) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let size: u64 = size.unwrap_or("0").parse().unwrap_or(0);
+        let original = PathBuf::from(original);
+        if original.exists() {
+            report
+                .failed
+                .push((original.clone(), "já existe de novo".to_string()));
+            leftovers.push_str(&format!("{stored}\t{}\t{size}\n", original.display()));
+            continue;
+        }
+        if let Some(parent) = original.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::rename(session.join(stored), &original) {
+            Ok(()) => {
+                report.bytes += size;
+                report.restored.push((original, size));
+            }
+            Err(error) => {
+                report.failed.push((original.clone(), error.to_string()));
+                leftovers.push_str(&format!("{stored}\t{}\t{size}\n", original.display()));
+            }
+        }
+    }
+    if leftovers.is_empty() {
+        fs::remove_dir_all(&session)?;
+    } else {
+        fs::write(session.join(JOURNAL), leftovers)?;
+    }
+    Ok(Some(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

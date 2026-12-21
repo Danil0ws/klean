@@ -29,6 +29,8 @@ pub struct IAReport {
     pub freed: u64,
     /// Esc pressed: caller returns to the menu instead of exiting.
     pub back_to_menu: bool,
+    /// U on the Done screen: caller opens the undo TUI, then the menu.
+    pub open_undo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +80,7 @@ impl State {
                 removed: 0,
                 freed: 0,
                 back_to_menu: false,
+                open_undo: false,
             },
             filter: FilterMode::All,
             search: String::new(),
@@ -352,6 +355,11 @@ pub fn run_ia(dry_run: bool) -> Result<IAReport> {
                 },
                 UiState::Done => match key.code {
                     KeyCode::Esc => {
+                        state.report.back_to_menu = true;
+                        return Ok(state.report);
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        state.report.open_undo = true;
                         state.report.back_to_menu = true;
                         return Ok(state.report);
                     }

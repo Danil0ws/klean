@@ -17,12 +17,16 @@ pub mod globals;
 pub mod ia;
 pub mod interactive;
 pub mod menu;
+pub mod stats;
+pub mod undo;
 
 pub use caches::run_caches;
 pub use globals::run_globals;
 pub use ia::run_ia;
 pub use interactive::InteractiveMode;
 pub use menu::{run_menu, MenuChoice};
+pub use stats::run_stats;
+pub use undo::run_undo;
 
 /// How long a toggled row stays lit.
 const FLASH: Duration = Duration::from_millis(450);
@@ -909,7 +913,7 @@ impl Tui {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  Esc — back to menu   Enter/Q — exit",
+                "  Esc — back to menu   U — undo   Enter/Q — exit",
                 Style::default().fg(Color::DarkGray),
             )),
         ];
