@@ -27,6 +27,8 @@ pub struct Cleaner {
     progress: Option<CleanProgressFn>,
     /// Checked between artifacts: an artifact is never left half-deleted.
     cancel: Option<Arc<AtomicBool>>,
+    /// Replaces the plain delete for items a tool must uninstall (npm, brew…).
+    remover: Option<Remover>,
 }
 
 /// One step of a clean run, as it happens.
@@ -43,12 +45,17 @@ pub enum CleanEvent<'a> {
         done: usize,
         total: usize,
     },
+    /// A line printed by the command removing the current item.
+    Output(&'a str),
     /// Artifact `index` is gone, or `error` says why it is not.
     Finished {
         index: usize,
         error: Option<&'a str>,
     },
 }
+
+/// Removes one item, streaming the output of whatever command it runs.
+pub type Remover = Arc<dyn Fn(&Artifact, &mut dyn FnMut(String)) -> Result<()> + Send + Sync>;
 
 pub type CleanProgressFn = Box<dyn Fn(CleanEvent<'_>) + Send + Sync>;
 
@@ -66,6 +73,7 @@ impl Cleaner {
             silent: false,
             progress: None,
             cancel: None,
+            remover: None,
         }
     }
 
@@ -94,6 +102,12 @@ impl Cleaner {
     /// Stop before the next artifact once `cancel` turns true.
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Delete through `remover` instead of removing `artifact.path`.
+    pub fn with_remover(mut self, remover: Option<Remover>) -> Self {
+        self.remover = remover;
         self
     }
 
@@ -148,6 +162,12 @@ impl Cleaner {
             return Err(anyhow!(
                 "Attempting to delete more than 50GB - please confirm manually"
             ));
+        }
+
+        // The remover never deletes `artifact.path` blindly, so the path checks
+        // below do not apply to it.
+        if self.remover.is_some() && self.action == CleanerAction::Delete {
+            return Ok(());
         }
 
         // Nested targets would delete a directory twice (parent first, then a
@@ -308,6 +328,12 @@ impl Cleaner {
 
     /// Delete an artifact permanently
     fn delete_artifact(&self, artifact: &Artifact) -> Result<()> {
+        if let Some(remover) = &self.remover {
+            return remover(artifact, &mut |line| {
+                self.report(CleanEvent::Output(&line));
+            });
+        }
+
         // `symlink_metadata` does not follow links: a symlinked artifact takes
         // the plain path below, which removes the link and never its target.
         let real_dir = fs::symlink_metadata(&artifact.path).is_ok_and(|meta| meta.is_dir());
@@ -537,6 +563,7 @@ mod tests {
                         "entry {} of {total}",
                         path.file_name().unwrap().to_string_lossy()
                     ),
+                    CleanEvent::Output(line) => line.to_string(),
                     CleanEvent::Finished { index, error } => {
                         format!("done {index} {}", error.is_some())
                     }
@@ -562,6 +589,34 @@ mod tests {
         assert_eq!(events.first().map(String::as_str), Some("start 0"));
         assert_eq!(events.last().map(String::as_str), Some("done 0 false"));
         assert!(events.iter().any(|e| e.starts_with("entry react of")));
+    }
+
+    #[test]
+    fn a_remover_replaces_the_delete_and_streams_its_output() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("tool");
+        fs::write(&path, "binary").unwrap();
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        let cleaner = Cleaner::new(CleanerAction::Delete, None, true)
+            .with_silent(true)
+            .with_remover(Some(Arc::new(|_, on_line| {
+                on_line("not installed".to_string());
+                Err(anyhow!("refused"))
+            })))
+            .with_progress(Box::new(move |event| {
+                if let CleanEvent::Output(line) = event {
+                    sink.lock().unwrap().push(line.to_string());
+                }
+            }));
+
+        let result = cleaner
+            .clean(vec![artifact(&path, temp_dir.path())], false)
+            .unwrap();
+
+        assert_eq!((result.deleted, result.failed), (0, 1));
+        assert!(path.exists(), "only the remover may touch the item");
+        assert_eq!(*output.lock().unwrap(), ["not installed"]);
     }
 
     #[test]

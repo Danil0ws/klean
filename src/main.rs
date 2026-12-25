@@ -12,7 +12,7 @@ use klean::scanner::{parse_size, Artifact, ArtifactScanner, ProjectGroup, ScanOu
 use klean::trash;
 use klean::tui::{
     run_caches, run_globals, run_menu, run_stats, run_undo, CleanContext, InteractiveMode,
-    MenuChoice,
+    ListKind, MenuChoice, SessionReport,
 };
 use klean::update;
 use klean::watch::{self, WatchOptions};
@@ -23,6 +23,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Exit code used when --fail-if-over is exceeded (CI gate). 1 stays "error".
 const EXIT_OVER_LIMIT: i32 = 2;
+
+/// What a list screen removed, once the terminal is back.
+fn print_report(cli: &Cli, report: &SessionReport, what: &str) {
+    if report.cleaned == 0 || cli.quiet {
+        return;
+    }
+    let freed = humansize::format_size(report.freed, humansize::BINARY);
+    println!("✓ {} {what} — {freed} freed", report.cleaned);
+}
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -52,20 +61,7 @@ fn main() -> Result<()> {
         Mode::Trash => return trash_report(cli.empty),
         Mode::Globals => {
             let report = run_globals(cli.dry_run)?;
-            if report.removed > 0 && !cli.quiet {
-                println!(
-                    "✓ {} package(s) removed{}",
-                    report.removed,
-                    if report.freed > 0 {
-                        format!(
-                            " — {} freed",
-                            humansize::format_size(report.freed, humansize::BINARY)
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
-            }
+            print_report(&cli, &report, "package(s) removed");
             return Ok(());
         }
         Mode::Update => {
@@ -76,41 +72,22 @@ fn main() -> Result<()> {
                 // Safe listing: dry-run never deletes, and a pipe gets a report.
                 for entry in klean::caches::scan_caches() {
                     println!(
-                        "{:>12}  {:<24} {} · {}",
+                        "{:>12}  {:<24} {}{}",
                         entry.size_string(),
                         entry.name,
                         entry.path.display(),
-                        entry.action
+                        if entry.in_use { "  (in use)" } else { "" }
                     );
                 }
                 return Ok(());
             }
-            let report = run_caches(false)?;
-            if report.removed > 0 && !cli.quiet {
-                println!(
-                    "✓ {} cache(s) cleaned — {} freed",
-                    report.removed,
-                    humansize::format_size(report.freed, humansize::BINARY)
-                );
-            }
+            let report = run_caches(cli.dry_run)?;
+            print_report(&cli, &report, "cache(s) cleaned");
             return Ok(());
         }
         Mode::IA => {
             let report = klean::tui::run_ia(cli.dry_run)?;
-            if report.removed > 0 && !cli.quiet {
-                println!(
-                    "✓ {} AI item(s) removed{}",
-                    report.removed,
-                    if report.freed > 0 {
-                        format!(
-                            " — {} freed",
-                            humansize::format_size(report.freed, humansize::BINARY)
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
-            }
+            print_report(&cli, &report, "AI item(s) removed");
             return Ok(());
         }
         _ => {}
@@ -173,70 +150,26 @@ fn main() -> Result<()> {
                 }
                 MenuChoice::Globals => {
                     let report = run_globals(cli.dry_run)?;
-                    if report.open_undo {
-                        run_undo()?;
-                        continue;
-                    }
                     if report.back_to_menu {
                         continue;
                     }
-                    if report.removed > 0 && !cli.quiet {
-                        println!(
-                            "✓ {} package(s) removed{}",
-                            report.removed,
-                            if report.freed > 0 {
-                                format!(
-                                    " — {} freed",
-                                    humansize::format_size(report.freed, humansize::BINARY)
-                                )
-                            } else {
-                                String::new()
-                            }
-                        );
-                    }
+                    print_report(&cli, &report, "package(s) removed");
                     return Ok(());
                 }
                 MenuChoice::IA => {
                     let report = klean::tui::run_ia(cli.dry_run)?;
-                    if report.open_undo {
-                        run_undo()?;
-                        continue;
-                    }
                     if report.back_to_menu {
                         continue;
                     }
-                    if report.removed > 0 && !cli.quiet {
-                        println!(
-                            "✓ {} AI item(s) removed{}",
-                            report.removed,
-                            if report.freed > 0 {
-                                format!(
-                                    " — {} freed",
-                                    humansize::format_size(report.freed, humansize::BINARY)
-                                )
-                            } else {
-                                String::new()
-                            }
-                        );
-                    }
+                    print_report(&cli, &report, "AI item(s) removed");
                     return Ok(());
                 }
                 MenuChoice::Caches => {
                     let report = run_caches(cli.dry_run)?;
-                    if report.open_undo {
-                        run_undo()?;
-                        continue;
-                    }
                     if report.back_to_menu {
                         continue;
                     }
-                    if report.removed > 0 && !cli.quiet {
-                        println!(
-                            "✓ {} cache(s) cleaned — {} freed",
-                            report.removed,
-                            humansize::format_size(report.freed, humansize::BINARY)
-                        );
-                    }
+                    print_report(&cli, &report, "cache(s) cleaned");
                     return Ok(());
                 }
                 MenuChoice::Update => {
@@ -267,8 +200,8 @@ fn main() -> Result<()> {
                         scanner,
                         CleanContext {
                             backup_dir: final_config.backup_dir.clone(),
-                            root: root.clone(),
                             allow_system_paths: cli.allow_system_paths,
+                            ..CleanContext::new(ListKind::Artifacts, root.clone())
                         },
                     )?;
 

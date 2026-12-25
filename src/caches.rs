@@ -1,12 +1,12 @@
-//! Tool caches (uv, npm, cargo, Maven, …): detect size, clean only what the
-//! user explicitly selected. Official clean commands are preferred; directory
-//! removal is the fallback for caches without one (cargo registry, ~/.m2, …).
+//! Tool caches (uv, npm, cargo, Maven, …): detect them and their size. The
+//! shared `Cleaner` removes the detected directory. The tools' own commands are
+//! not used: `uv cache clean` blocks while any uv process runs, and
+//! `brew cleanup -s` / `pnpm store prune` leave most of the cache behind.
 //! Docker is intentionally excluded: pruning images/volumes is not a cache
 //! cleanup and can destroy state the user still needs.
 
-use anyhow::Result;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheEntry {
@@ -14,9 +14,8 @@ pub struct CacheEntry {
     pub name: String,
     pub path: PathBuf,
     pub size_bytes: u64,
-    /// Human-readable clean action shown in the TUI (e.g. `uv cache clean`).
-    pub action: String,
-    command: Option<(&'static str, &'static [&'static str])>,
+    /// Something still relies on it: running uv tools, linked pnpm packages.
+    pub in_use: bool,
 }
 
 impl CacheEntry {
@@ -28,9 +27,8 @@ impl CacheEntry {
 struct Spec {
     id: &'static str,
     name: &'static str,
-    /// Candidate paths relative to $HOME; first existing one wins.
+    /// Candidate paths relative to $HOME; every non-empty one is listed.
     paths: &'static [&'static str],
-    command: Option<(&'static str, &'static [&'static str])>,
 }
 
 const SPECS: &[Spec] = &[
@@ -38,13 +36,11 @@ const SPECS: &[Spec] = &[
         id: "uv",
         name: "uv",
         paths: &[".cache/uv", "Library/Caches/uv"],
-        command: Some(("uv", &["cache", "clean"])),
     },
     Spec {
         id: "npm",
         name: "npm",
         paths: &[".npm/_cacache", "Library/Caches/npm"],
-        command: Some(("npm", &["cache", "clean", "--force"])),
     },
     Spec {
         id: "pnpm",
@@ -54,79 +50,66 @@ const SPECS: &[Spec] = &[
             "Library/pnpm/store",
             ".pnpm-store",
         ],
-        command: Some(("pnpm", &["store", "prune"])),
     },
     Spec {
         id: "yarn",
         name: "yarn",
         paths: &[".cache/yarn", "Library/Caches/Yarn"],
-        command: Some(("yarn", &["cache", "clean"])),
     },
     Spec {
         id: "pip",
         name: "pip",
         paths: &[".cache/pip", "Library/Caches/pip"],
-        command: Some(("pip", &["cache", "purge"])),
     },
     Spec {
         id: "cargo",
         name: "cargo registry",
         paths: &[".cargo/registry/cache"],
-        command: None,
     },
     Spec {
         id: "cargo-git",
         name: "cargo git checkouts",
         paths: &[".cargo/git"],
-        command: None,
     },
     Spec {
         id: "maven",
         name: "maven local repository",
         paths: &[".m2/repository"],
-        command: None,
     },
     Spec {
         id: "gradle",
         name: "gradle",
         paths: &[".gradle/caches"],
-        command: None,
     },
     Spec {
         id: "go",
         name: "go build cache",
         paths: &[".cache/go-build", "Library/Caches/go-build"],
-        command: Some(("go", &["clean", "-cache"])),
     },
     Spec {
         id: "brew",
         name: "homebrew",
         paths: &["Library/Caches/Homebrew", ".cache/Homebrew"],
-        command: Some(("brew", &["cleanup", "-s"])),
     },
     Spec {
         id: "bun",
         name: "bun",
         paths: &[".bun/install/cache"],
-        command: None,
     },
     Spec {
         id: "deno",
         name: "deno",
         paths: &[".cache/deno", "Library/Caches/deno"],
-        command: None,
     },
     Spec {
         id: "composer",
         name: "composer",
         paths: &[".cache/composer", ".composer/cache"],
-        command: Some(("composer", &["clear-cache"])),
     },
     Spec {
         id: "nuget",
         name: "nuget",
         paths: &[".nuget/packages"],
-        command: Some(("dotnet", &["nuget", "locals", "all", "--clear"])),
     },
 ];
 
@@ -143,25 +126,30 @@ pub fn scan_caches_with_progress(
     let mut entries = Vec::new();
     for (i, spec) in SPECS.iter().enumerate() {
         progress(i + 1, spec.name);
-        let Some(path) = spec.paths.iter().map(|p| home.join(p)).find(|p| p.is_dir()) else {
-            continue;
-        };
-        let size_bytes = dir_size(&path);
-        if size_bytes == 0 {
-            continue;
+        for path in spec.paths.iter().map(|p| home.join(p)) {
+            // Resolved, so a symlinked cache frees its target and is listed once.
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if entries.iter().any(|e: &CacheEntry| e.path == path) {
+                continue;
+            }
+            let size_bytes = dir_size(&path);
+            if size_bytes == 0 {
+                continue;
+            }
+            entries.push(CacheEntry {
+                id: spec.id,
+                name: spec.name.to_string(),
+                in_use: match spec.id {
+                    "uv" => uv_in_use(&path),
+                    "pnpm" => pnpm_has_links(&path),
+                    _ => false,
+                },
+                path,
+                size_bytes,
+            });
         }
-        let action = match spec.command {
-            Some((bin, args)) => format!("{bin} {}", args.join(" ")),
-            None => format!("remove {}", path.display()),
-        };
-        entries.push(CacheEntry {
-            id: spec.id,
-            name: spec.name.to_string(),
-            path,
-            size_bytes,
-            action,
-            command: spec.command,
-        });
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.size_bytes));
     entries
@@ -174,39 +162,20 @@ pub fn scan_caches() -> Vec<CacheEntry> {
     }
 }
 
-/// Clean one cache. Dry-run never touches anything. When an official command
-/// exists it is used; if the binary is missing we fall back to removing the
-/// cache directory itself (never anything outside the detected path).
-pub fn clean_cache(entry: &CacheEntry, dry_run: bool) -> Result<()> {
-    clean_cache_with_log(entry, dry_run, &mut |_| {})
+/// Every running uv process holds a shared lock on the cache; `uvx` tools even
+/// run from inside it.
+fn uv_in_use(cache: &Path) -> bool {
+    File::open(cache.join(".lock"))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
-/// Same, streaming captured command output line by line (TUI log panel).
-pub fn clean_cache_with_log(
-    entry: &CacheEntry,
-    dry_run: bool,
-    on_line: &mut dyn FnMut(String),
-) -> Result<()> {
-    if dry_run {
-        return Ok(());
-    }
-    if let Some((bin, args)) = entry.command {
-        // Captured, never inherited: output must not paint over the TUI.
-        // A missing binary falls through to removing the directory itself.
-        let available = Command::new(bin)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok();
-        if available {
-            return crate::runner::run_captured(bin, args, on_line);
-        }
-    }
-    if entry.path.is_dir() {
-        std::fs::remove_dir_all(&entry.path)?;
-    }
-    Ok(())
+/// pnpm's global virtual store: packages symlinked from here, not copied.
+fn pnpm_has_links(store: &Path) -> bool {
+    std::fs::read_dir(store).is_ok_and(|versions| {
+        versions
+            .flatten()
+            .any(|version| dir_size(&version.path().join("links")) > 0)
+    })
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -260,15 +229,37 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_never_deletes_and_clean_removes_dir_cache() {
-        let home = fake_home();
+    fn lists_every_location_once_and_skips_empty_ones() {
+        let home = tempfile::tempdir().unwrap();
+        for dir in [".cache/pip", "Library/Caches/pip", "Library/Caches/uv"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        // An empty first candidate must not hide the real cache.
+        std::fs::write(home.path().join("Library/Caches/pip/wheel"), "x").unwrap();
+        std::fs::write(home.path().join("Library/Caches/uv/wheel"), "xy").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            home.path().join("Library/Caches/uv"),
+            home.path().join(".cache/uv"),
+        )
+        .unwrap();
+
         let entries = scan_caches_with_progress(home.path(), |_, _| {});
-        let cargo = entries.iter().find(|e| e.id == "cargo").unwrap();
-        clean_cache(cargo, true).unwrap();
-        assert!(cargo.path.is_dir(), "dry-run must not delete");
-        clean_cache(cargo, false).unwrap();
-        assert!(!cargo.path.exists());
-        // Sibling caches untouched: only the selected one is cleaned.
-        assert!(home.path().join(".cache/uv").is_dir());
+        let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["uv", "pip"]);
+    }
+
+    #[test]
+    fn a_locked_uv_cache_is_reported_in_use() {
+        let home = fake_home();
+        let lock = File::create(home.path().join(".cache/uv/.lock")).unwrap();
+        let in_use = || {
+            scan_caches_with_progress(home.path(), |_, _| {})
+                .iter()
+                .any(|e| e.id == "uv" && e.in_use)
+        };
+        assert!(!in_use());
+        lock.lock_shared().unwrap();
+        assert!(in_use());
     }
 }

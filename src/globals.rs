@@ -135,18 +135,11 @@ pub fn uninstall_with_log(
             .or_else(|_| run("pip", &["uninstall", "-y", &pkg.name], on_line)),
         Manager::Brew => run("brew", &["uninstall", &pkg.name], on_line),
         Manager::Binary => {
-            let home = home_dir().unwrap_or_else(|| PathBuf::from("/"));
-            let candidates = [
-                home.join(".local").join("bin").join(&pkg.name),
-                home.join("bin").join(&pkg.name),
-            ];
-            for path in &candidates {
-                if path.exists() {
-                    std::fs::remove_file(path)?;
-                    return Ok(());
-                }
-            }
-            bail!("binary {} not found in ~/.local/bin or ~/bin", pkg.name)
+            let Some(path) = &pkg.path else {
+                bail!("binary {} not found in ~/.local/bin or ~/bin", pkg.name)
+            };
+            std::fs::remove_file(path)?;
+            Ok(())
         }
         Manager::Runtime => {
             if let Some(path) = &pkg.path {
@@ -521,7 +514,10 @@ fn scan_binaries() -> Vec<GlobalPackage> {
             }
             let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
             let version = get_binary_version(&path);
-            packages.push(make_pkg(name, version, Manager::Binary, size_bytes));
+            packages.push(GlobalPackage {
+                path: Some(path),
+                ..make_pkg(name, version, Manager::Binary, size_bytes)
+            });
         }
     }
 

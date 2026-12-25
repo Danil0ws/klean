@@ -10,15 +10,15 @@ use ratatui::{backend::CrosstermBackend, style::Color, Terminal};
 use std::collections::BTreeSet;
 use std::io::stdout;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::{CleanContext, CleanFeed, ConfirmChoice, InputMode, ScanFeed, Tui, TuiState};
+use super::{CleanContext, CleanFeed, ConfirmChoice, InputMode, ListKind, ScanFeed, Tui, TuiState};
 use crate::cleaner::{CleanEvent, Cleaner, CleanerAction};
 use crate::history;
-use crate::scanner::ArtifactScanner;
+use crate::scanner::{Artifact, ArtifactScanner, ProgressFn};
 use crate::trash;
 
 /// What a TUI session did, so the shell can say it once the screen is restored.
@@ -51,10 +51,23 @@ impl Drop for TerminalGuard {
 }
 
 impl InteractiveMode {
+    /// The artifact screen.
+    pub fn run_scan(scanner: ArtifactScanner, ctx: CleanContext) -> Result<SessionReport> {
+        Self::run(ctx, move |progress, cancel| {
+            let scanner = scanner.with_cancel(cancel).with_progress(progress);
+            Ok(scanner.scan()?.artifacts)
+        })
+    }
+
+    /// Any list screen: `scan` reports what it is reading and returns the rows.
+    ///
     /// Scans on a worker thread behind the loading screen, then runs the list on
     /// the alternate screen. Cleaning happens here too, so the result stays on
     /// screen instead of flashing past after the UI closes.
-    pub fn run_scan(scanner: ArtifactScanner, ctx: CleanContext) -> Result<SessionReport> {
+    pub fn run(
+        ctx: CleanContext,
+        scan: impl FnOnce(ProgressFn, Arc<AtomicBool>) -> Result<Vec<Artifact>> + Send + 'static,
+    ) -> Result<SessionReport> {
         // The scan runs off-thread so the loading screen can breathe: it names
         // the directory being read and counts folders while it works.
         let feed = Arc::new(Mutex::new(ScanFeed::new()));
@@ -66,22 +79,17 @@ impl InteractiveMode {
         let cancel_for_scanner = Arc::clone(&scan_cancel);
         let handle = std::thread::spawn(move || {
             let progress = Arc::clone(&worker);
-            let scanner = scanner
-                .with_cancel(cancel_for_scanner)
-                .with_progress(Box::new(move |path: &Path| {
-                    if let Ok(mut feed) = progress.lock() {
-                        feed.current = Some(path.to_path_buf());
-                        feed.dirs += 1;
-                    }
-                }));
+            let on_progress: ProgressFn = Box::new(move |path: &Path| {
+                if let Ok(mut feed) = progress.lock() {
+                    feed.current = Some(path.to_path_buf());
+                    feed.dirs += 1;
+                }
+            });
 
-            let outcome = scanner.scan();
+            let outcome = scan(on_progress, cancel_for_scanner);
             let mut feed = worker.lock().unwrap_or_else(|error| error.into_inner());
             feed.done = true;
-            feed.outcome = Some(match outcome {
-                Ok(outcome) => Ok(outcome.artifacts),
-                Err(error) => Err(error.to_string()),
-            });
+            feed.outcome = Some(outcome.map_err(|error| error.to_string()));
         });
 
         // Setup terminal. Mouse capture is what makes the wheel scroll the list
@@ -97,9 +105,9 @@ impl InteractiveMode {
         // screen bleeds through every cell the new frame leaves empty.
         terminal.clear()?;
 
-        let mut state = TuiState::new(Vec::new(), ctx.root.clone());
+        let mut state = TuiState::for_context(Vec::new(), &ctx);
         let mut scanning = true;
-        let mut scan_cancelled = false;
+        let mut updates: Option<mpsc::Receiver<_>> = None;
         let mut cleaning: Option<CleanJob> = None;
         let mut back_to_menu = false;
 
@@ -108,13 +116,8 @@ impl InteractiveMode {
             if scanning {
                 let mut feed = feed.lock().unwrap_or_else(|error| error.into_inner());
                 if feed.done {
-                    if scan_cancelled {
-                        // Aborted by the user: go back to menu (or quit).
-                        drop(feed);
-                        break;
-                    }
                     match feed.outcome.take() {
-                        Some(Ok(artifacts)) => state = TuiState::new(artifacts, ctx.root.clone()),
+                        Some(Ok(artifacts)) => state = TuiState::for_context(artifacts, &ctx),
                         Some(Err(error)) => state.notice = Some(format!("✗ {error}")),
                         None => {}
                     }
@@ -128,10 +131,15 @@ impl InteractiveMode {
                 }
             }
 
+            if let Some(found) = updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                state.apply_updates(&found);
+                updates = None;
+            }
+
             terminal.draw(|f| {
                 if scanning {
                     let feed = feed.lock().unwrap_or_else(|error| error.into_inner());
-                    Tui::render_scanning(f, &feed, &ctx.root);
+                    Tui::render_scanning(f, &feed, &ctx.root, ctx.kind);
                     return;
                 }
                 // The list stays behind every dialog, so the context never
@@ -167,20 +175,26 @@ impl InteractiveMode {
                         // Cancel or quit during the loading/scanning screen.
                         if scanning {
                             match key.code {
-                                KeyCode::Esc => {
-                                    scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    scan_cancelled = true;
-                                    back_to_menu = true;
-                                }
-                                KeyCode::Char('q') | KeyCode::Char('Q') => {
-                                    scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    scan_cancelled = true;
-                                }
-                                _ => {}
+                                KeyCode::Esc => back_to_menu = true,
+                                KeyCode::Char('q') | KeyCode::Char('Q') => {}
+                                _ => continue,
                             }
-                            continue;
+                            scan_cancel.store(true, Ordering::Relaxed);
+                            break;
                         }
                         match state.input_mode {
+                            InputMode::Normal if state.search_mode => match key.code {
+                                KeyCode::Esc | KeyCode::Enter => state.search_mode = false,
+                                KeyCode::Backspace => {
+                                    state.search.pop();
+                                    state.refilter();
+                                }
+                                KeyCode::Char(c) => {
+                                    state.search.push(c);
+                                    state.refilter();
+                                }
+                                _ => {}
+                            },
                             InputMode::Normal => match key.code {
                                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                                     state.input_mode = InputMode::Exiting;
@@ -204,6 +218,21 @@ impl InteractiveMode {
                                     state.move_down();
                                 }
                                 KeyCode::Char('a') | KeyCode::Char('A') => state.select_all(),
+                                KeyCode::Char('f') | KeyCode::Char('F') => state.cycle_filter(),
+                                KeyCode::Char('/') => {
+                                    state.search_mode = !ctx.kind.filters().is_empty()
+                                }
+                                KeyCode::Char('u') | KeyCode::Char('U') if updates.is_none() => {
+                                    if let Some(check) = ctx.updates.clone() {
+                                        let (tx, rx) = mpsc::channel();
+                                        std::thread::spawn(move || tx.send(check()));
+                                        updates = Some(rx);
+                                        state.updates = Some(None);
+                                    }
+                                }
+                                KeyCode::Char('d') if ctx.kind == ListKind::AI => {
+                                    state.select_duplicates()
+                                }
                                 KeyCode::Char('d') | KeyCode::Char('D') => state.deselect_all(),
                                 KeyCode::Char('i') | KeyCode::Char('I') => state.invert_selection(),
                                 KeyCode::Enter => {
@@ -220,13 +249,15 @@ impl InteractiveMode {
                                 _ => {}
                             },
                             InputMode::Confirmation => {
+                                let can_trash = state.can_trash();
                                 let chosen = match key.code {
                                     KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
-                                        state.confirm_choice = state.confirm_choice.previous();
+                                        state.confirm_choice =
+                                            state.confirm_choice.previous(can_trash);
                                         None
                                     }
                                     KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
-                                        state.confirm_choice = state.confirm_choice.next();
+                                        state.confirm_choice = state.confirm_choice.next(can_trash);
                                         None
                                     }
                                     KeyCode::Enter => Some(state.confirm_choice),
@@ -235,7 +266,7 @@ impl InteractiveMode {
                                     }
                                     // Trash instead of delete: `U` (or `klean
                                     // undo`) brings it all back.
-                                    KeyCode::Char('t') | KeyCode::Char('T') => {
+                                    KeyCode::Char('t') | KeyCode::Char('T') if can_trash => {
                                         Some(ConfirmChoice::Trash)
                                     }
                                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -334,7 +365,11 @@ impl InteractiveMode {
             cleaned: state.session_cleaned,
             back_to_menu,
         };
-        let _ = handle.join();
+        // The folder walk stops at once; a scan waiting on `brew` or `npm` does
+        // not, and only reads, so it is left to finish on its own.
+        if ctx.kind == ListKind::Artifacts {
+            let _ = handle.join();
+        }
         // Restore terminal before the caller prints anything.
         drop(guard);
 
@@ -360,10 +395,17 @@ fn start_clean(
 ) -> Option<CleanJob> {
     let to_clean = state.get_selected_artifacts();
 
+    // Trashing moves the path itself; anything else goes through the remover.
+    let remover = ctx
+        .remover
+        .clone()
+        .filter(|_| action != CleanerAction::Trash);
+
     // Refusals (too big, nested, system paths) are cheap: answer before any
     // thread starts, and leave the selection as it was.
     let check = Cleaner::new(action, ctx.backup_dir.clone(), ctx.allow_system_paths)
         .with_root(ctx.root.clone())
+        .with_remover(remover.clone())
         .with_silent(true);
     if let Err(error) = check.verify_safety(&to_clean) {
         state.notice = Some(format!("✗ {error}"));
@@ -378,10 +420,11 @@ fn start_clean(
         .cancel
         .clone();
     let worker = Arc::clone(&feed);
-    let (backup_dir, root, allow_system_paths) = (
+    let (backup_dir, root, allow_system_paths, dry_run) = (
         ctx.backup_dir.clone(),
         ctx.root.clone(),
         ctx.allow_system_paths,
+        ctx.dry_run,
     );
 
     let handle = std::thread::spawn(move || {
@@ -392,6 +435,7 @@ fn start_clean(
             // top of the table.
             .with_silent(true)
             .with_cancel(cancel)
+            .with_remover(remover)
             .with_progress(Box::new(move |event: CleanEvent<'_>| {
                 if let Ok(mut feed) = progress.lock() {
                     feed.record(event);
@@ -409,7 +453,10 @@ fn start_clean(
             .collect::<BTreeSet<_>>()
             .len();
 
-        let outcome = cleaner.clean(to_clean, false).and_then(|result| {
+        let outcome = cleaner.clean(to_clean, dry_run).and_then(|result| {
+            if dry_run {
+                return Ok(result);
+            }
             history::record(
                 &root,
                 action_label,
@@ -438,7 +485,7 @@ fn finish_clean(state: &mut TuiState, job: CleanJob) {
     match feed.outcome.take() {
         Some(Ok(result)) => state.apply_clean_result(&result, run),
         Some(Err(error)) => {
-            state.prune_missing();
+            state.prune_missing(&run.cleaned);
             state.notice = Some(format!("✗ {error}"));
             state.input_mode = InputMode::Normal;
         }

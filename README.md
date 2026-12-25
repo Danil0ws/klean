@@ -55,7 +55,7 @@ Inspired by [npkill](https://github.com/voidcosmos/npkill), **klean** expands th
 **All**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danil0ws/klean/main/scripts/install.sh | sh
-# options: --version v1.8.8  --prefix /usr/local/bin  --dry-run
+# options: --version v1.8.9  --prefix /usr/local/bin  --dry-run
 ```
 
 ### Quick Install
@@ -218,7 +218,10 @@ as a duplicate.
 
 ## Global Packages (`klean globals`)
 
-List and remove globally installed packages (npm, cargo, pip, brew).
+List and remove globally installed packages (npm, cargo, pip, brew), on the
+same screens as artifact cleaning, plus `F` (filter), `/` (search) and `U` (check
+for updates). Packages are uninstalled by their manager, so the trash is only
+offered for loose binaries and runtimes.
 
 ```bash
 klean globals
@@ -228,12 +231,13 @@ klean globals
 
 Detect and clean tool caches — uv, npm, pnpm, yarn, pip, cargo registry/git,
 Maven (`~/.m2`), Gradle, Go build cache, Homebrew, bun, deno, Composer and
-NuGet — in the same TUI pattern as artifact cleaning. Official clean commands
-are used when available (`uv cache clean`, `npm cache clean --force`,
-`pnpm store prune`, `pip cache purge`, `go clean -cache`, `brew cleanup -s`, …);
-caches without one are removed by directory. Nothing is cleaned without
-explicit selection (`Space`/`A`/`I`/`D`) plus confirmation. Docker is
-intentionally excluded (pruning images/volumes is not cache cleanup).
+NuGet — on the same screens as artifact cleaning, trash and undo included. The
+cache directory itself is removed; the tools' own commands are not used, because
+`uv cache clean` waits for every running uv process and `brew cleanup -s` /
+`pnpm store prune` keep most of the cache. A cache that is in use (running `uvx`
+tools, linked pnpm packages) is marked `⚠`: those may break until restarted or
+reinstalled. Nothing is cleaned without explicit selection plus confirmation.
+Docker is intentionally excluded (pruning images/volumes is not cache cleanup).
 
 ```bash
 klean caches            # interactive TUI

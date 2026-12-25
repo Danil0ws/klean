@@ -1,12 +1,13 @@
-use crate::cleaner::{CleanEvent, CleanResult, CleanerAction};
+use crate::cleaner::{CleanEvent, CleanResult, CleanerAction, Remover};
 use crate::scanner::Artifact;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState},
     Frame,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ pub mod caches;
 pub mod globals;
 pub mod ia;
 pub mod interactive;
+pub mod kind;
 pub mod menu;
 pub mod stats;
 pub mod undo;
@@ -23,7 +25,8 @@ pub mod undo;
 pub use caches::run_caches;
 pub use globals::run_globals;
 pub use ia::run_ia;
-pub use interactive::InteractiveMode;
+pub use interactive::{InteractiveMode, SessionReport};
+pub use kind::ListKind;
 pub use menu::{run_menu, MenuChoice};
 pub use stats::run_stats;
 pub use undo::run_undo;
@@ -70,20 +73,52 @@ impl ConfirmChoice {
         Self::ALL.iter().position(|c| *c == self).unwrap_or(0)
     }
 
-    pub fn next(self) -> Self {
-        Self::ALL[(self.position() + 1) % Self::ALL.len()]
+    /// Next button, stepping over Trash when the selection cannot go there.
+    pub fn next(self, can_trash: bool) -> Self {
+        match Self::ALL[(self.position() + 1) % Self::ALL.len()] {
+            ConfirmChoice::Trash if !can_trash => ConfirmChoice::Cancel,
+            choice => choice,
+        }
     }
 
-    pub fn previous(self) -> Self {
-        Self::ALL[(self.position() + Self::ALL.len() - 1) % Self::ALL.len()]
+    pub fn previous(self, can_trash: bool) -> Self {
+        match Self::ALL[(self.position() + Self::ALL.len() - 1) % Self::ALL.len()] {
+            ConfirmChoice::Trash if !can_trash => ConfirmChoice::Clean,
+            choice => choice,
+        }
     }
 }
 
+/// Looks up newer versions: item path → latest version.
+pub type UpdateCheck = Arc<dyn Fn() -> HashMap<PathBuf, String> + Send + Sync>;
+
 /// Everything the TUI needs to clean without leaving the screen.
 pub struct CleanContext {
+    pub kind: ListKind,
     pub backup_dir: Option<PathBuf>,
+    /// Shortens displayed paths and names the run in the history.
     pub root: PathBuf,
     pub allow_system_paths: bool,
+    /// Go through the motions without removing anything.
+    pub dry_run: bool,
+    /// How items that are not plain paths are removed.
+    pub remover: Option<Remover>,
+    /// `U` on the list, when the screen supports it.
+    pub updates: Option<UpdateCheck>,
+}
+
+impl CleanContext {
+    pub fn new(kind: ListKind, root: PathBuf) -> Self {
+        CleanContext {
+            kind,
+            backup_dir: None,
+            root,
+            allow_system_paths: false,
+            dry_run: false,
+            remover: None,
+            updates: None,
+        }
+    }
 }
 
 /// Numbers of one clean run, kept on screen until the user dismisses them.
@@ -164,8 +199,7 @@ impl ScanFeed {
     }
 }
 
-/// Live progress for any scan screen (globals, IA, caches): the same loading
-/// pattern as the artifact scan — logo, stage, counter with rate, current item.
+/// What the loading screen shows: logo, stage, counter with rate, current item.
 #[derive(Debug, Clone)]
 pub struct LoadingFeed {
     pub started: Instant,
@@ -191,35 +225,6 @@ impl LoadingFeed {
     }
 }
 
-/// Live removal progress shared by globals / IA / caches: the worker thread
-/// streams captured command output here; the UI only ever renders this feed,
-/// so child processes never write to the terminal themselves.
-#[derive(Debug, Default)]
-pub struct RemoveFeed {
-    pub log: Vec<String>,
-    pub total: usize,
-    pub done: usize,
-    pub removed: usize,
-    pub freed: u64,
-    pub finished: bool,
-}
-
-impl RemoveFeed {
-    pub fn new(total: usize) -> Self {
-        Self {
-            total,
-            ..Self::default()
-        }
-    }
-    pub fn push(&mut self, line: String) {
-        // Bound the log: keep the tail the user can actually scroll back to.
-        if self.log.len() >= 500 {
-            self.log.drain(..100);
-        }
-        self.log.push(line);
-    }
-}
-
 /// Live clean progress: written by the worker thread, read once per frame.
 pub struct CleanFeed {
     pub started: Instant,
@@ -232,6 +237,8 @@ pub struct CleanFeed {
     pub entry: Option<PathBuf>,
     pub entry_done: usize,
     pub entry_total: usize,
+    /// Last line printed by the command removing the current item.
+    pub output: Option<String>,
     /// Finished artifacts in completion order, with the error when one failed.
     pub finished: Vec<(usize, Option<String>)>,
     /// Bytes of the artifacts removed so far.
@@ -256,6 +263,7 @@ impl CleanFeed {
             entry: None,
             entry_done: 0,
             entry_total: 0,
+            output: None,
             finished: Vec::new(),
             freed: 0,
             processed: 0,
@@ -273,7 +281,9 @@ impl CleanFeed {
                 self.entry = None;
                 self.entry_done = 0;
                 self.entry_total = 0;
+                self.output = None;
             }
+            CleanEvent::Output(line) => self.output = Some(line.to_string()),
             CleanEvent::Entry { path, done, total } => {
                 self.entry = Some(path.to_path_buf());
                 self.entry_done = done;
@@ -342,6 +352,20 @@ impl CleanFeed {
 }
 
 pub struct TuiState {
+    pub kind: ListKind,
+    pub dry_run: bool,
+    /// Index into `kind.filters()`.
+    pub filter: usize,
+    pub search: String,
+    /// Keys go to the search box instead of the list.
+    pub search_mode: bool,
+    /// Update check: `None` never asked, `Some(None)` running, then the count.
+    pub updates: Option<Option<usize>>,
+    /// Items the filter or search hides, with their marks. Nothing hidden is
+    /// ever counted or cleaned.
+    parked: Vec<(Artifact, bool)>,
+    /// Items the last run moved to the trash, to put the same rows back.
+    trashed: Vec<Artifact>,
     pub selected: usize,
     pub artifacts: Vec<Artifact>,
     pub selected_artifacts: Vec<bool>,
@@ -378,6 +402,14 @@ impl TuiState {
         let mut table_state = TableState::default();
         table_state.select(if count == 0 { None } else { Some(0) });
         TuiState {
+            kind: ListKind::Artifacts,
+            dry_run: false,
+            filter: 0,
+            search: String::new(),
+            search_mode: false,
+            updates: None,
+            parked: Vec::new(),
+            trashed: Vec::new(),
             selected: 0,
             artifacts,
             selected_artifacts: vec![false; count],
@@ -395,6 +427,77 @@ impl TuiState {
             flash: None,
             confirm_choice: ConfirmChoice::Clean,
         }
+    }
+
+    pub fn for_context(artifacts: Vec<Artifact>, ctx: &CleanContext) -> Self {
+        TuiState {
+            kind: ctx.kind,
+            dry_run: ctx.dry_run,
+            ..TuiState::new(artifacts, ctx.root.clone())
+        }
+    }
+
+    /// Next view of `F`, then show what matches.
+    pub fn cycle_filter(&mut self) {
+        let filters = self.kind.filters();
+        if !filters.is_empty() {
+            self.filter = (self.filter + 1) % filters.len();
+            self.refilter();
+        }
+    }
+
+    /// Re-split the items into listed and parked after a filter/search change.
+    pub fn refilter(&mut self) {
+        let mut all: Vec<(Artifact, bool)> = std::mem::take(&mut self.artifacts)
+            .into_iter()
+            .zip(std::mem::take(&mut self.selected_artifacts))
+            .chain(std::mem::take(&mut self.parked))
+            .collect();
+        all.sort_by(|(a, _), (b, _)| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+
+        let query = self.search.to_lowercase();
+        let filter = self.kind.filters().get(self.filter);
+        let (listed, parked): (Vec<_>, Vec<_>) = all.into_iter().partition(|(item, _)| {
+            filter.is_none_or(|(_, matches)| matches(item))
+                && item.name.to_lowercase().contains(&query)
+        });
+        self.parked = parked;
+        (self.artifacts, self.selected_artifacts) = listed.into_iter().unzip();
+        self.selected = 0;
+        self.flash = None;
+        self.table_state
+            .select((!self.artifacts.is_empty()).then_some(0));
+        self.update_total_size();
+    }
+
+    /// Mark exactly the duplicated items.
+    pub fn select_duplicates(&mut self) {
+        self.selected_artifacts = self.artifacts.iter().map(|a| !a.is_safe).collect();
+        self.update_total_size();
+        let count = self.selected_count();
+        self.show_toast(format!("✓ {count} duplicates selected"), Color::Green);
+    }
+
+    /// Show the newer versions next to the installed ones.
+    pub fn apply_updates(&mut self, updates: &HashMap<PathBuf, String>) {
+        let mut count = 0;
+        let parked = self.parked.iter_mut().map(|(item, _)| item);
+        for item in self.artifacts.iter_mut().chain(parked) {
+            if let Some(version) = updates.get(&item.path) {
+                let shown = item.project.display().to_string();
+                let installed = shown.split(" → ").next().unwrap_or_default();
+                item.project = PathBuf::from(format!("{installed} → {version}"));
+                count += 1;
+            }
+        }
+        self.updates = Some(Some(count));
+    }
+
+    /// Everything selected can go to the trash.
+    pub fn can_trash(&self) -> bool {
+        self.get_selected_artifacts()
+            .iter()
+            .all(|item| self.kind.can_trash(item))
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, color: Color) {
@@ -508,12 +611,12 @@ impl TuiState {
 
     /// Number of distinct projects in the current list.
     pub fn project_count(&self) -> usize {
-        Self::distinct_projects(self.artifacts.iter())
+        self.distinct_groups(self.artifacts.iter())
     }
 
     /// Number of distinct projects among the selected artifacts.
     pub fn selected_project_count(&self) -> usize {
-        Self::distinct_projects(
+        self.distinct_groups(
             self.artifacts
                 .iter()
                 .enumerate()
@@ -522,8 +625,14 @@ impl TuiState {
         )
     }
 
-    fn distinct_projects<'a>(artifacts: impl Iterator<Item = &'a Artifact>) -> usize {
-        let mut projects: Vec<&Path> = artifacts.map(|a| a.project.as_path()).collect();
+    /// Distinct projects, or tools / managers / types on the other screens.
+    fn distinct_groups<'a>(&self, artifacts: impl Iterator<Item = &'a Artifact>) -> usize {
+        let mut projects: Vec<&Path> = artifacts
+            .map(|a| match self.kind {
+                ListKind::Artifacts => a.project.as_path(),
+                _ => Path::new(&a.pattern_name),
+            })
+            .collect();
         projects.sort();
         projects.dedup();
         projects.len()
@@ -588,11 +697,16 @@ impl TuiState {
             .collect()
     }
 
-    /// Drop whatever is no longer on disk and clear the marks: the run is over,
+    /// Drop whatever is gone (no longer on disk, or uninstalled) and clear the marks: the run is over,
     /// and leaving everything marked makes the whole list look deleted (and
     /// Enter would clean it again).
-    pub fn prune_missing(&mut self) {
-        self.artifacts.retain(|artifact| artifact.path.exists());
+    pub fn prune_missing(&mut self, cleaned: &[Artifact]) {
+        if self.kind.on_disk() {
+            self.artifacts.retain(|artifact| artifact.path.exists());
+        } else if !self.dry_run {
+            self.artifacts
+                .retain(|artifact| !cleaned.iter().any(|gone| gone.path == artifact.path));
+        }
         let count = self.artifacts.len();
         self.selected_artifacts = vec![false; count];
         self.selected = self.selected.min(count.saturating_sub(1));
@@ -609,32 +723,40 @@ impl TuiState {
     /// disk failed, so it stays listed for a retry, and the freed total
     /// accumulates for the rest of the session.
     pub fn apply_clean_result(&mut self, result: &CleanResult, run: CleanRun) {
-        self.prune_missing();
-        self.session_freed += result.total_size_freed;
-        self.session_cleaned += result.deleted + result.backed_up;
+        self.prune_missing(&run.cleaned);
+        if !self.dry_run {
+            self.session_freed += result.total_size_freed;
+            self.session_cleaned += result.deleted + result.backed_up;
+        }
         self.notice = None;
         self.toast = None;
 
         let mut breakdown: Vec<(String, usize, u64)> = Vec::new();
         for artifact in &run.cleaned {
-            match breakdown
-                .iter_mut()
-                .find(|(name, _, _)| *name == artifact.name)
-            {
+            // Packages all have different names: group them by manager / type.
+            let label = if self.kind.on_disk() {
+                &artifact.name
+            } else {
+                &artifact.pattern_name
+            };
+            match breakdown.iter_mut().find(|(name, _, _)| name == label) {
                 Some((_, count, size)) => {
                     *count += 1;
                     *size += artifact.size;
                 }
-                None => breakdown.push((artifact.name.clone(), 1, artifact.size)),
+                None => breakdown.push((label.clone(), 1, artifact.size)),
             }
         }
         breakdown.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-        let largest = run
-            .cleaned
-            .iter()
-            .max_by_key(|a| a.size)
-            .map(|a| (a.relative_to(&self.root).display().to_string(), a.size));
+        let largest = run.cleaned.iter().max_by_key(|a| a.size).map(|a| {
+            let shown = if self.kind.on_disk() {
+                a.relative_to(&self.root).display().to_string()
+            } else {
+                a.name.clone()
+            };
+            (shown, a.size)
+        });
 
         self.last_result = Some(LastResult {
             action: run.action,
@@ -647,10 +769,13 @@ impl TuiState {
             elapsed: run.elapsed,
             planned: run.planned,
             cancelled: run.cancelled,
-            projects: Self::distinct_projects(run.cleaned.iter()),
+            projects: self.distinct_groups(run.cleaned.iter()),
             breakdown,
             largest,
         });
+        if run.action == CleanerAction::Trash {
+            self.trashed = run.cleaned;
+        }
         self.input_mode = InputMode::Summary;
     }
 
@@ -660,6 +785,10 @@ impl TuiState {
         let freed: u64 = restored.iter().map(|(_, size)| size).sum();
 
         for (path, size) in restored {
+            if let Some(row) = self.trashed.iter().position(|a| a.path == *path) {
+                self.artifacts.push(self.trashed.swap_remove(row));
+                continue;
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -764,176 +893,6 @@ impl Tui {
         ])
     }
 
-    /// Pattern footer: key hints line + selection status line, bordered.
-    /// `extra_keys` are screen-specific hints appended after the standard set;
-    /// `note` is an optional third status line (search, updates, filter…).
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_pattern_footer(
-        f: &mut Frame,
-        area: Rect,
-        action: &str,
-        extra_keys: &[(&str, &str)],
-        selected_count: usize,
-        selected_size: u64,
-        total_size: u64,
-        note: Option<String>,
-    ) {
-        let mut keys: Vec<(&str, &str)> = vec![
-            ("↑↓", "move"),
-            ("Space", "mark"),
-            ("A", "all"),
-            ("I", "invert"),
-            ("D", "none"),
-            ("Enter", action),
-            ("Q", "quit"),
-            ("Esc", "menu"),
-        ];
-        keys.extend_from_slice(extra_keys);
-        let mut lines = vec![Line::from(
-            keys.into_iter()
-                .flat_map(|(key, label)| key_hint(key, label))
-                .collect::<Vec<_>>(),
-        )];
-        lines.push(if selected_count == 0 {
-            Line::from(Span::styled(
-                "○ nothing selected — Space marks the row, A marks all, click also selects",
-                Style::default().fg(Color::DarkGray),
-            ))
-        } else {
-            let fraction = if total_size == 0 {
-                0.0
-            } else {
-                selected_size as f64 / total_size as f64
-            };
-            Line::from(vec![
-                Span::styled(
-                    format!("● {selected_count} selected · {} ", bytes(selected_size)),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("de {} ", bytes(total_size)),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(size_bar(fraction, 12), Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!(" {:.0}%", fraction * 100.0),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-        });
-        if let Some(note) = note {
-            lines.push(Line::from(Span::styled(
-                note,
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-        let footer = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
-        f.render_widget(footer, area);
-    }
-
-    /// Removing/Log screen in the artifact pattern: ` klean ` badge header
-    /// with counts, progress gauge, chronological log panel. The caller adds
-    /// the pattern footer below, exactly like the list screens.
-    pub fn render_removing(f: &mut Frame, area: Rect, noun: &str, feed: &RemoveFeed) {
-        let percent = (feed.done.min(feed.total) * 100)
-            .checked_div(feed.total)
-            .unwrap_or(100) as u16;
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(0)])
-            .split(area);
-        let title = Self::pattern_title(format!(
-            "removing {} · {}/{} · {} freed",
-            noun,
-            feed.done.min(feed.total),
-            feed.total,
-            bytes(feed.freed)
-        ));
-        let gauge = Gauge::default()
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray))
-                    .title(title),
-            )
-            .gauge_style(Style::default().fg(Color::Cyan))
-            .percent(percent)
-            .label(format!("{}/{}", feed.done.min(feed.total), feed.total));
-        f.render_widget(gauge, chunks[0]);
-
-        let inner_w = chunks[1].width.saturating_sub(2).max(1) as usize;
-        let visible = chunks[1].height.saturating_sub(2) as usize;
-        // Chronological, wrapped, pinned to the tail.
-        let mut wrapped = 0usize;
-        let lines: Vec<Line> = feed
-            .log
-            .iter()
-            .map(|l| {
-                wrapped += (l.chars().count().max(1)).div_ceil(inner_w);
-                let color = if l.starts_with('✓') {
-                    Color::Green
-                } else if l.starts_with('✗') {
-                    Color::Red
-                } else if l.starts_with('$') {
-                    Color::Cyan
-                } else {
-                    Color::Gray
-                };
-                Line::from(Span::styled(l.clone(), Style::default().fg(color)))
-            })
-            .collect();
-        let scroll = wrapped.saturating_sub(visible) as u16;
-        let log = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray))
-                    .title(" Log "),
-            );
-        f.render_widget(log, chunks[1]);
-    }
-
-    /// Done screen in the artifact pattern (badge header + status lines).
-    pub fn render_done(f: &mut Frame, area: Rect, summary: String) {
-        let text = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  ✓ {summary}"),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Esc — back to menu   U — undo   Enter/Q — exit",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-        let p = Paragraph::new(text).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title(Self::pattern_title("done".to_string())),
-        );
-        f.render_widget(p, area);
-    }
-
-    pub fn size_bar(fraction: f64, width: usize) -> String {
-        size_bar(fraction, width)
-    }
-
-    pub fn bytes(size: u64) -> String {
-        bytes(size)
-    }
-
     /// Loading screen in the artifact pattern: logo, stage, counter with
     /// rate and elapsed clock, current item, Esc/Q.
     pub fn render_loading(f: &mut Frame, feed: &LoadingFeed) {
@@ -962,15 +921,7 @@ impl Tui {
         ]));
         let seconds = elapsed.as_secs_f32();
         let rate = if seconds >= 0.5 && feed.count > 3 {
-            format!(
-                " · {:.0} {}/s",
-                feed.count as f32 / seconds,
-                if feed.unit == "folders" {
-                    "pastas"
-                } else {
-                    feed.unit
-                }
-            )
+            format!(" · {:.0} {}/s", feed.count as f32 / seconds, feed.unit)
         } else {
             String::new()
         };
@@ -999,15 +950,16 @@ impl Tui {
         f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
     }
 
-    pub fn render_scanning(f: &mut Frame, feed: &ScanFeed, root: &Path) {
+    pub fn render_scanning(f: &mut Frame, feed: &ScanFeed, root: &Path, kind: ListKind) {
+        let (stage, unit) = kind.loading();
         let current = feed
             .current
             .as_ref()
             .map(|c| c.strip_prefix(root).unwrap_or(c).display().to_string());
         let loading = LoadingFeed {
             started: feed.started,
-            stage: "reading folders and files".to_string(),
-            unit: "folders",
+            stage: stage.to_string(),
+            unit,
             count: feed.dirs,
             current,
         };
@@ -1022,8 +974,11 @@ impl Tui {
             .filter(|(_, _, at)| at.elapsed() < TOAST)
             .cloned();
 
+        let view = view_line(state);
+
         // The footer gains a line per extra message (toast, session, notice).
         let extra_lines = usize::from(toast.is_some())
+            + usize::from(view.is_some())
             + usize::from(state.session_cleaned > 0)
             + usize::from(state.notice.is_some())
             + usize::from(unsafe_selected > 0);
@@ -1051,12 +1006,13 @@ impl Tui {
         }
 
         let bold = Style::default().add_modifier(Modifier::BOLD);
+        let (name_header, location_header) = state.kind.headers();
         let header = Row::new(vec![
             Cell::from(" "),
-            Cell::from("ARTIFACT").style(bold),
+            Cell::from(name_header).style(bold),
             Cell::from(Line::from("SIZE").alignment(Alignment::Right)).style(bold),
             Cell::from(""),
-            Cell::from("PROJECT / PATH").style(bold),
+            Cell::from(location_header).style(bold),
         ])
         .style(Style::default().fg(Color::Cyan))
         .height(1);
@@ -1098,8 +1054,12 @@ impl Tui {
 
                 Row::new(vec![
                     Cell::from(if is_selected { "●" } else { "○" }),
-                    Cell::from(artifact.name.clone()),
-                    Cell::from(Line::from(artifact.size_string()).alignment(Alignment::Right)),
+                    Cell::from(if artifact.is_safe || state.kind == ListKind::Artifacts {
+                        artifact.name.clone()
+                    } else {
+                        format!("⚠ {}", artifact.name)
+                    }),
+                    Cell::from(Line::from(size_label(artifact)).alignment(Alignment::Right)),
                     Cell::from(Span::styled(size_bar(fraction, 8), bar_style)),
                     Cell::from(location(artifact, &state.root)),
                 ])
@@ -1117,9 +1077,11 @@ impl Tui {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                " {} artifacts · {} projects · {} ",
+                " {} {} · {} {}s · {} ",
                 state.artifacts.len(),
+                state.kind.noun(),
                 state.project_count(),
+                state.kind.group(),
                 bytes(total)
             )),
         ]);
@@ -1154,27 +1116,31 @@ impl Tui {
             let inner = Block::default().borders(Borders::ALL).inner(chunks[0]);
             f.render_widget(Clear, inner);
             f.render_widget(
-                Paragraph::new("✨ nothing left to clean — Q to quit")
-                    .alignment(Alignment::Center)
-                    .style(Style::default().fg(Color::Green)),
+                Paragraph::new(if state.parked.is_empty() {
+                    "✨ nothing left to clean — Q to quit"
+                } else {
+                    "no match — change the filter (F) or the search (/)"
+                })
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::Green)),
                 inner,
             );
         }
 
+        let keys = [
+            ("↑↓", "move"),
+            ("Space", "mark"),
+            ("A", "all"),
+            ("I", "invert"),
+            ("D", "none"),
+            ("Enter", "clean"),
+            ("Q", "quit"),
+            ("Esc", "menu"),
+        ];
         let mut status_text = vec![Line::from(
-            [
-                ("↑↓", "move"),
-                ("Space", "mark"),
-                ("A", "all"),
-                ("I", "invert"),
-                ("D", "none"),
-                ("Enter", "clean"),
-                ("Q", "quit"),
-                ("Esc", "menu"),
-            ]
-            .into_iter()
-            .flat_map(|(key, label)| key_hint(key, label))
-            .collect::<Vec<_>>(),
+            keys.into_iter()
+                .flat_map(|(key, label)| key_hint(key, label))
+                .collect::<Vec<_>>(),
         )];
 
         let count = state.selected_count();
@@ -1192,8 +1158,9 @@ impl Tui {
             Line::from(vec![
                 Span::styled(
                     format!(
-                        "● {count} selected in {} project(s) · {} ",
+                        "● {count} selected in {} {}(s) · {} ",
                         state.selected_project_count(),
+                        state.kind.group(),
                         bytes(state.total_selected_size)
                     ),
                     Style::default()
@@ -1201,7 +1168,7 @@ impl Tui {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("de {} ", bytes(total)),
+                    format!("of {} ", bytes(total)),
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(size_bar(fraction, 12), Style::default().fg(Color::Green)),
@@ -1211,6 +1178,8 @@ impl Tui {
                 ),
             ])
         });
+
+        status_text.extend(view);
 
         if let Some((text, color, _)) = toast {
             status_text.push(Line::from(Span::styled(text, Style::default().fg(color))));
@@ -1229,9 +1198,7 @@ impl Tui {
 
         if unsafe_selected > 0 {
             status_text.push(Line::from(Span::styled(
-                format!(
-                    "⚠ {unsafe_selected} selected may be source code, not build output (bin, out, Library…) — double check"
-                ),
+                format!("⚠ {unsafe_selected} selected {}", state.kind.caution()),
                 Style::default().fg(Color::Yellow),
             )));
         }
@@ -1264,14 +1231,20 @@ impl Tui {
         let count = state.selected_count();
         let projects = state.selected_project_count();
         let unsafe_selected = state.selected_unsafe_count();
+        let group = state.kind.group();
+        let can_trash = state.can_trash();
 
         let (headline, accent) = match choice {
             ConfirmChoice::Clean if backup => (
-                format!("Move {count} item(s) from {projects} project(s) to backup?"),
+                format!("Move {count} item(s) from {projects} {group}(s) to backup?"),
                 Color::Yellow,
             ),
+            ConfirmChoice::Clean if state.dry_run => (
+                format!("Dry run: simulate removing {count} item(s)?"),
+                Color::Cyan,
+            ),
             ConfirmChoice::Clean => (
-                format!("Permanently delete {count} item(s) from {projects} project(s)?"),
+                format!("Permanently delete {count} item(s) from {projects} {group}(s)?"),
                 Color::Red,
             ),
             ConfirmChoice::Trash => (
@@ -1325,8 +1298,9 @@ impl Tui {
             lines.push(Line::from(""));
             lines.push(
                 Line::from(Span::styled(
-                    format!(
-                        "⚠ {unsafe_selected} may be source code, not build output — double check"
+                    truncate_middle(
+                        &format!("⚠ {unsafe_selected} {}", state.kind.caution()),
+                        inner_width,
                     ),
                     Style::default().fg(Color::Yellow),
                 ))
@@ -1337,6 +1311,7 @@ impl Tui {
         lines.push(Line::from(""));
         let buttons: Vec<Span> = ConfirmChoice::ALL
             .iter()
+            .filter(|button| can_trash || **button != ConfirmChoice::Trash)
             .flat_map(|button| {
                 let (key, label, color) = match button {
                     ConfirmChoice::Clean if backup => ("Y", "Backup", Color::Yellow),
@@ -1504,6 +1479,14 @@ impl Tui {
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]));
+            } else if let Some(output) = &feed.output {
+                current.push(Line::from(vec![
+                    Span::styled("  └ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        truncate_middle(output, inner_width.saturating_sub(4)),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]));
             }
         } else if !feed.done {
             current.push(Line::from(Span::styled(
@@ -1556,7 +1539,13 @@ impl Tui {
         let inner_width = usize::from(width.saturating_sub(4));
         let removed = result.removed();
 
-        let (icon, headline, accent) = if result.cancelled {
+        let (icon, headline, accent) = if state.dry_run {
+            (
+                "✓",
+                "Dry run — nothing was removed".to_string(),
+                Color::Cyan,
+            )
+        } else if result.cancelled {
             ("⏸", "Cleanup interrupted".to_string(), Color::Yellow)
         } else if removed == 0 && result.failed > 0 {
             ("✗", "Nothing removed".to_string(), Color::Red)
@@ -1571,16 +1560,18 @@ impl Tui {
         };
 
         let verb = match result.action {
+            _ if state.dry_run => "would be freed",
             CleanerAction::Delete => "freed",
             CleanerAction::Trash => "moved to trash (U to undo)",
             CleanerAction::Backup => "moved to backup",
         };
 
         let mut scope = format!(
-            "in {} · {} item(s) · {} project(s)",
+            "in {} · {} item(s) · {} {}(s)",
             human_duration(result.elapsed),
             removed,
-            result.projects
+            result.projects,
+            state.kind.group()
         );
         if result.cancelled {
             scope.push_str(&format!(
@@ -1740,6 +1731,48 @@ fn fit_lines(lines: &mut Vec<Line>, screen_height: u16, keep_tail: usize) {
     }
 }
 
+/// Filter, search and update keys, each with its current state, on the screens
+/// that have them.
+fn view_line(state: &TuiState) -> Option<Line<'static>> {
+    let (filter, _) = state.kind.filters().get(state.filter)?;
+    let mut spans = key_hint("F", &format!("filter: {filter}"));
+    spans.extend(key_hint(
+        "/",
+        &if state.search_mode {
+            format!("search: {}▏ (Enter to finish)", state.search)
+        } else if state.search.is_empty() {
+            "search".to_string()
+        } else {
+            format!("search: {}", state.search)
+        },
+    ));
+    match state.kind {
+        ListKind::Globals => spans.extend(key_hint(
+            "U",
+            &match state.updates {
+                None => "check updates".to_string(),
+                Some(None) => "⟳ checking updates…".to_string(),
+                Some(Some(count)) => format!("⬆ {count} update(s) available"),
+            },
+        )),
+        ListKind::AI => {
+            let dupes = state.artifacts.iter().filter(|a| !a.is_safe).count();
+            spans.extend(key_hint("d", &format!("mark {dupes} duplicate(s)")));
+        }
+        _ => {}
+    }
+    Some(Line::from(spans))
+}
+
+/// Size of a row; pip does not report one, and those rows have no real path.
+fn size_label(artifact: &Artifact) -> String {
+    if artifact.size == 0 && !artifact.path.is_absolute() {
+        "—".to_string()
+    } else {
+        artifact.size_string()
+    }
+}
+
 fn bytes(size: u64) -> String {
     humansize::format_size(size, humansize::BINARY)
 }
@@ -1803,7 +1836,7 @@ fn item_line(
             format!("{name:<18}  "),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("{:>10}  ", artifact.size_string())),
+        Span::raw(format!("{:>10}  ", size_label(artifact))),
         Span::styled(
             tail,
             Style::default().fg(if error.is_some() {
@@ -1994,9 +2027,15 @@ mod tests {
     #[test]
     fn confirm_focus_cycles_both_ways() {
         let choice = ConfirmChoice::Clean;
-        assert_eq!(choice.next(), ConfirmChoice::Trash);
-        assert_eq!(choice.next().next().next(), ConfirmChoice::Clean);
-        assert_eq!(choice.previous(), ConfirmChoice::Cancel);
+        assert_eq!(choice.next(true), ConfirmChoice::Trash);
+        assert_eq!(
+            choice.next(true).next(true).next(true),
+            ConfirmChoice::Clean
+        );
+        assert_eq!(choice.previous(true), ConfirmChoice::Cancel);
+        // Without a trash there are only two buttons.
+        assert_eq!(choice.next(false), ConfirmChoice::Cancel);
+        assert_eq!(ConfirmChoice::Cancel.previous(false), ConfirmChoice::Clean);
     }
 
     #[test]
@@ -2190,14 +2229,79 @@ mod tests {
         assert_eq!(sizes, vec![300, 50, 10]);
     }
 
-    #[test]
-    fn remove_feed_log_is_bounded() {
-        let mut feed = RemoveFeed::new(1);
-        for i in 0..600 {
-            feed.push(format!("line {i}"));
+    fn package(name: &str, manager: &str, size: u64) -> Artifact {
+        Artifact {
+            path: PathBuf::from(format!("{manager}:{name}")),
+            size,
+            name: name.to_string(),
+            pattern_name: manager.to_string(),
+            modified: None,
+            is_safe: true,
+            project: PathBuf::from("1.0"),
         }
-        assert!(feed.log.len() <= 500);
-        assert_eq!(feed.log.last().unwrap(), "line 599");
+    }
+
+    fn packages(dry_run: bool) -> TuiState {
+        let ctx = CleanContext {
+            dry_run,
+            ..CleanContext::new(ListKind::Globals, PathBuf::from("global packages"))
+        };
+        let items = vec![
+            package("eslint", "npm", 30),
+            package("node 20", "runtime", 20),
+            package("ripgrep", "cargo", 10),
+        ];
+        TuiState::for_context(items, &ctx)
+    }
+
+    #[test]
+    fn hidden_items_keep_their_mark_but_are_never_cleaned() {
+        let mut state = packages(false);
+        state.select_all();
+        state.search = "RIP".to_string();
+        state.refilter();
+        let selected = state.get_selected_artifacts();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "ripgrep");
+        assert_eq!(state.total_selected_size, 10);
+
+        state.search.clear();
+        state.cycle_filter();
+        assert_eq!(state.artifacts.len(), 2, "runtimes are filtered out");
+        state.cycle_filter();
+        assert!(state.can_trash(), "a runtime is a plain folder");
+        state.cycle_filter();
+        assert_eq!(state.selected_count(), 3);
+        assert!(!state.can_trash(), "npm packages cannot be trashed");
+    }
+
+    #[test]
+    fn uninstalled_packages_leave_the_list_and_failures_stay() {
+        let result = CleanResult {
+            deleted: 1,
+            backed_up: 0,
+            trashed: 0,
+            failed: 1,
+            total_size_freed: 30,
+            errors: vec!["boom".to_string()],
+        };
+        for (dry_run, left) in [(false, 2), (true, 3)] {
+            let mut state = packages(dry_run);
+            let gone = state.artifacts[0].clone();
+            state.apply_clean_result(&result, run(CleanerAction::Delete, vec![gone]));
+            assert_eq!(state.artifacts.len(), left);
+            assert_eq!(state.session_freed, if dry_run { 0 } else { 30 });
+        }
+    }
+
+    #[test]
+    fn updates_are_shown_next_to_the_installed_version() {
+        let mut state = packages(false);
+        let updates = HashMap::from([(PathBuf::from("npm:eslint"), "2.0".to_string())]);
+        state.apply_updates(&updates);
+        state.apply_updates(&updates);
+        assert_eq!(state.artifacts[0].project, PathBuf::from("1.0 → 2.0"));
+        assert_eq!(state.updates, Some(Some(1)));
     }
 
     fn artifact_at(path: &Path) -> Artifact {
